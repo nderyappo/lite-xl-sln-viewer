@@ -23,8 +23,15 @@ function SolutionView:new()
   self.target_size = 220 * SCALE
   self.treeview = nil
   self.loader = nil
+  self.on_change = nil
   self.item_icon_width = 0
   self.item_text_spacing = 0
+end
+
+function SolutionView:notify_change()
+  if self.on_change then
+    self.on_change(self)
+  end
 end
 
 local function is_branch(node)
@@ -261,6 +268,7 @@ function SolutionView:select_row(index)
   elseif y + h > top + self.size.y then
     self.scroll.to.y = y + h - self.size.y
   end
+  self:notify_change()
 end
 
 function SolutionView:move_selection(delta)

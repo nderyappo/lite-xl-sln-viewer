@@ -1,15 +1,17 @@
 -- mod-version:3
 -- Solution tree plugin for Lite XL.
--- M2: real .sln parsing, solution folders/projects, picker and file opening.
+-- M5: recursive discovery, live updates and persistent expansion/selection.
 local core = require "core"
 local common = require "core.common"
 local command = require "core.command"
 local config = require "core.config"
+local dirwatch = require "core.dirwatch"
 local keymap = require "core.keymap"
 local model = require "plugins.solution_tree.model"
 local parser_sln = require "plugins.solution_tree.parser_sln"
 local parser_slnx = require "plugins.solution_tree.parser_slnx"
 local project_files = require "plugins.solution_tree.project_files"
+local state = require "plugins.solution_tree.state"
 local SolutionView = require "plugins.solution_tree.view"
 
 local parsers = {
@@ -22,11 +24,55 @@ config.plugins.solution_tree.enabled =
   config.plugins.solution_tree.enabled ~= false
 config.plugins.solution_tree.width =
   config.plugins.solution_tree.width or 220 * SCALE
+config.plugins.solution_tree.restore_last =
+  config.plugins.solution_tree.restore_last ~= false
+config.plugins.solution_tree.search_max_depth =
+  config.plugins.solution_tree.search_max_depth or 6
+config.plugins.solution_tree.search_max_dirs =
+  config.plugins.solution_tree.search_max_dirs or 1000
+config.plugins.solution_tree.search_skip_dirs =
+  config.plugins.solution_tree.search_skip_dirs or {}
 
 local solution_view
 local treeview
 local treeview_leaf
 local current_tree
+local persisted = state.load()
+local state_dirty = false
+local watch = dirwatch.new()
+local watched = {}
+local watch_dirty = false
+local pending_solution = false
+local solution_reload_at = 0
+local solution_modified = nil
+local watched_project_dir = nil
+
+local function mark_dirty()
+  state_dirty = true
+end
+
+local function debug_log(fmt, ...)
+  local path = config.plugins.solution_tree.debug_log
+  if not path then return end
+  local file = io.open(path, "a")
+  if not file then return end
+  file:write(string.format(fmt, ...), "\n")
+  file:close()
+end
+
+local function search_options()
+  local settings = config.plugins.solution_tree
+  return {
+    max_depth = settings.search_max_depth,
+    max_dirs = settings.search_max_dirs,
+    skip_dirs = settings.search_skip_dirs,
+  }
+end
+
+local function find_candidates()
+  if not core.project_dir then return {} end
+  return model.find_solutions_anywhere(core.project_dir, search_options())
+end
 
 -- Switch the panel view without stealing focus from the document unless the
 -- panel itself was focused.
@@ -38,6 +84,7 @@ local function set_panel_view(view)
   if previous and previous ~= solution_view and previous ~= treeview then
     core.set_active_view(previous)
   end
+  mark_dirty()
 end
 
 local function show_solution_view()
@@ -48,14 +95,20 @@ local function show_file_view()
   set_panel_view(treeview)
 end
 
+local function panel_mode()
+  if treeview_leaf and treeview_leaf.active_view == solution_view then
+    return "solution"
+  end
+  return "tree"
+end
+
 local function toggle_view()
   if not treeview_leaf or not solution_view or not treeview then
     core.warn("solution_tree: plugin is not initialized")
     return
   end
 
-  local showing_solution = treeview_leaf.active_view == solution_view
-  if showing_solution then
+  if treeview_leaf.active_view == solution_view then
     show_file_view()
   else
     show_solution_view()
@@ -73,7 +126,37 @@ local function parser_for(path)
   return ext and parsers[ext:lower()] or nil
 end
 
-local function load_solution(path)
+local function capture_session()
+  if not current_tree or not solution_view then return nil end
+  return state.capture(current_tree.root, solution_view.selected, panel_mode())
+end
+
+local function store_session()
+  if not current_tree then return end
+  local session = capture_session()
+  if session then
+    persisted.sessions[current_tree.source_path] = session
+  end
+end
+
+local function save_state()
+  store_session()
+  state.save(persisted)
+  state_dirty = false
+end
+
+local function load_node(node)
+  project_files.ensure_loaded(node, config.plugins.solution_tree)
+  watch_dirty = true
+  mark_dirty()
+end
+
+-- Forward declaration: used by load_solution().
+local sync_watch
+
+local function load_solution(path, opts)
+  opts = opts or {}
+
   local parser = parser_for(path)
   if not parser then
     set_empty("Unsupported solution format")
@@ -81,16 +164,61 @@ local function load_solution(path)
     return false
   end
 
+  local session
+  if current_tree and path == current_tree.source_path then
+    session = capture_session()
+  end
+  if not session then
+    session = persisted.sessions[path]
+  end
+
   local tree, err = parser.parse(path)
   if not tree then
+    if opts.keep_on_error then
+      core.warn("solution_tree: %s", tostring(err))
+      return false
+    end
     set_empty("Cannot load solution")
     core.error("solution_tree: %s", tostring(err))
     return false
   end
 
   current_tree = tree
+  local info = system.get_file_info(tree.source_path)
+  solution_modified = info and info.modified or nil
+
+  local selected
+  if session then
+    selected = state.restore(tree.root, session, load_node)
+  end
+
   solution_view.empty_message = "No solution loaded"
   solution_view:set_root(tree.root)
+
+  if selected then
+    local index = solution_view:row_index(selected)
+    if index then
+      solution_view:select_row(index)
+    end
+  end
+
+  if opts.panel == "solution" then
+    show_solution_view()
+  elseif opts.panel == "tree" then
+    show_file_view()
+  elseif opts.panel ~= "keep" then
+    if session and session.panel then
+      if session.panel == "solution" then show_solution_view() else show_file_view() end
+    end
+  end
+
+  state.remember(persisted, path, 10)
+  persisted.last_project_dir = core.project_dir
+  mark_dirty()
+
+  sync_watch()
+  save_state()
+
   core.log("solution_tree: loaded %s (%d projects, %d folders)",
     tree.source_path, tree.counts.projects, tree.counts.folders)
   return true
@@ -104,16 +232,33 @@ local function solution_label(path)
   return path
 end
 
+local function merge_with_recent(candidates)
+  local result, seen = {}, {}
+  for _, path in ipairs(candidates or {}) do
+    if not seen[path] then
+      seen[path] = true
+      result[#result + 1] = path
+    end
+  end
+  for _, path in ipairs(persisted.recent or {}) do
+    if not seen[path] and system.get_file_info(path)
+        and core.project_dir and model.path_is_inside(core.project_dir, path) then
+      seen[path] = true
+      result[#result + 1] = path
+    end
+  end
+  return result
+end
+
 local function pick_solution(candidates)
   candidates = candidates or {}
   if #candidates == 0 then
     set_empty("No .sln/.slnx found - use solution:pick")
     return
   end
+
   if #candidates == 1 then
-    if load_solution(candidates[1]) then
-      show_solution_view()
-    end
+    load_solution(candidates[1], { panel = "solution" })
     return
   end
 
@@ -134,8 +279,8 @@ local function pick_solution(candidates)
     submit = function(text, item)
       local label = item and item.text or text
       local path = paths[label] or paths[text]
-      if path and load_solution(path) then
-        show_solution_view()
+      if path then
+        load_solution(path, { panel = "solution" })
       end
     end,
     suggest = function(text)
@@ -150,7 +295,13 @@ local function find_and_pick()
     set_empty("Open a project folder first")
     return
   end
-  pick_solution(model.find_solutions(core.project_dir))
+
+  local candidates = find_candidates()
+  if #candidates == 1 then
+    load_solution(candidates[1], { panel = "solution" })
+    return
+  end
+  pick_solution(merge_with_recent(candidates))
 end
 
 local function autodetect()
@@ -158,15 +309,19 @@ local function autodetect()
     set_empty("Open a project folder first")
     return
   end
-  local candidates = model.find_solutions(core.project_dir)
+
+  if config.plugins.solution_tree.restore_last and persisted.last_solution then
+    local last = persisted.last_solution
+    if system.get_file_info(last) and model.path_is_inside(core.project_dir, last) then
+      if load_solution(last, { panel = "solution" }) then return end
+    end
+  end
+
+  local candidates = find_candidates()
   if #candidates == 0 then
     set_empty("No .sln/.slnx found - use solution:pick")
   elseif #candidates == 1 then
-    if load_solution(candidates[1]) then
-      -- A single solution in the opened folder: start in the solution tree
-      -- instead of the regular file tree.
-      show_solution_view()
-    end
+    load_solution(candidates[1], { panel = "solution" })
   else
     set_empty(string.format("%d solutions found - run solution:pick", #candidates))
   end
@@ -174,7 +329,7 @@ end
 
 local function refresh_solution()
   if current_tree then
-    load_solution(current_tree.source_path)
+    load_solution(current_tree.source_path, { panel = "keep" })
   else
     autodetect()
   end
@@ -233,6 +388,140 @@ local function add_toolbar_button()
   end
 end
 
+local function walk_tree(node, fn)
+  if not node then return end
+  fn(node)
+  for _, child in ipairs(node.children or {}) do
+    walk_tree(child, fn)
+  end
+end
+
+sync_watch = function()
+  local desired = {}
+  debug_log("sync_watch")
+  if current_tree then
+    desired[current_tree.source_path] = true
+    desired[model.dirname(current_tree.source_path)] = true
+
+    walk_tree(current_tree.root, function(node)
+      if node.kind == "project" and node.loaded and node.abs_path then
+        desired[model.dirname(node.abs_path)] = true
+      elseif node.kind == "folder" and node.loaded and node.abs_path then
+        desired[node.abs_path] = true
+      end
+    end)
+  end
+
+  for dir in pairs(watched) do
+    if not desired[dir] then
+      watch:unwatch(dir)
+    end
+  end
+  for dir in pairs(desired) do
+    if not watched[dir] then
+      watch:watch(dir)
+      debug_log("watch %s", dir)
+    end
+  end
+  watched = desired
+end
+
+local function find_loaded_dir(path)
+  local found
+  if not current_tree then return nil end
+
+  walk_tree(current_tree.root, function(node)
+    if found then return end
+    if node.kind == "project" and node.loaded and node.abs_path then
+      if model.dirname(node.abs_path) == path then found = node end
+    elseif node.kind == "folder" and node.loaded and node.abs_path == path then
+      found = node
+    end
+  end)
+  return found
+end
+
+local function handle_fs_change(path)
+  path = path and model.normalize_path(path) or path
+  debug_log("change %s", tostring(path))
+  if not current_tree then return end
+
+  local solution_path = current_tree.source_path
+  if path == solution_path then
+    pending_solution = true
+    solution_reload_at = system.get_time() + 0.3
+    return
+  end
+
+  -- The solution file itself lives in this directory. Check its mtime first:
+  -- a project file change in the same folder must not trigger a full reparse.
+  if path == model.dirname(solution_path) then
+    local info = system.get_file_info(solution_path)
+    local modified = info and info.modified or nil
+    if modified and modified ~= solution_modified then
+      solution_modified = modified
+      pending_solution = true
+      solution_reload_at = system.get_time() + 0.3
+      return
+    end
+  end
+
+  local node = find_loaded_dir(path)
+  debug_log("loaded node: %s", tostring(node and node.name))
+  if node then
+    project_files.reload(node, config.plugins.solution_tree)
+    if solution_view.selected and not solution_view:row_index(solution_view.selected) then
+      solution_view.selected = nil
+    end
+    solution_view:rebuild_rows()
+    watch_dirty = true
+    mark_dirty()
+  end
+end
+
+local function reload_solution()
+  pending_solution = false
+  if not current_tree then return end
+
+  local path = current_tree.source_path
+  if not system.get_file_info(path) then
+    core.warn("solution_tree: solution file disappeared: %s", path)
+    return
+  end
+  load_solution(path, { panel = "keep", keep_on_error = true })
+end
+
+local function start_watcher()
+  core.add_thread(function()
+    debug_log("watcher start")
+    while true do
+      if core.project_dir ~= watched_project_dir then
+        watched_project_dir = core.project_dir
+        current_tree = nil
+        autodetect()
+        watch_dirty = true
+      end
+
+      watch:check(function(path)
+        handle_fs_change(path)
+      end, 0.01, 0.5)
+
+      if pending_solution and system.get_time() >= solution_reload_at then
+        reload_solution()
+      end
+      if watch_dirty then
+        sync_watch()
+        watch_dirty = false
+      end
+      if state_dirty then
+        save_state()
+      end
+
+      coroutine.yield(0.5)
+    end
+  end)
+end
+
 local function setup()
   if not config.plugins.solution_tree.enabled then return end
 
@@ -257,8 +546,9 @@ local function setup()
   solution_view = SolutionView()
   solution_view.treeview = treeview
   solution_view.target_size = config.plugins.solution_tree.width
-  solution_view.loader = function(node)
-    project_files.ensure_loaded(node, config.plugins.solution_tree)
+  solution_view.loader = load_node
+  solution_view.on_change = function()
+    mark_dirty()
   end
 
   -- The treeview leaf is locked, and Node:add_view() refuses locked nodes.
@@ -274,7 +564,12 @@ local function setup()
   if previous then core.set_active_view(previous) end
 
   add_toolbar_button()
+
+  watched_project_dir = core.project_dir
   autodetect()
+  sync_watch()
+  save_state()
+  start_watcher()
 end
 
 setup()
@@ -286,4 +581,6 @@ return {
   load = load_solution,
   pick = find_and_pick,
   refresh = refresh_solution,
+  save = save_state,
+  find_candidates = find_candidates,
 }

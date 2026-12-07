@@ -19,11 +19,15 @@ end
 package.preload["plugins.solution_tree.parser_slnx"] = function()
   return assert(loadfile(root .. "/solution_tree/parser_slnx.lua"))()
 end
+package.preload["plugins.solution_tree.state"] = function()
+  return assert(loadfile(root .. "/solution_tree/state.lua"))()
+end
 
 local model = require "plugins.solution_tree.model"
 local parser = require "plugins.solution_tree.parser_sln"
 local parser_slnx = require "plugins.solution_tree.parser_slnx"
 local project_files = require "plugins.solution_tree.project_files"
+local state = require "plugins.solution_tree.state"
 local xml = require "plugins.solution_tree.xml"
 
 local failures = 0
@@ -321,6 +325,15 @@ eq(models.children[2].name, "User.cs", "nested file")
 eq(models.children[2].rel_path, "Models/User.cs", "nested relative path")
 eq(models.children[2].abs_path, "/proj/Models/User.cs", "nested abs path")
 
+-- reload preserves expansion/loaded state and merges new entries
+project_dirs["/proj"] = { "Models", "Program.cs", "NewFile.cs", "bin", ".DS_Store", "App.csproj" }
+project_info["/proj/NewFile.cs"] = { type = "file" }
+project_files.reload(cs_project, {})
+eq(#cs_project.children, 4, "reload child count")
+eq(child(cs_project, "Models"), models, "reload keeps folder object")
+eq(models.loaded, true, "reload keeps folder loaded")
+check(child(cs_project, "NewFile.cs") ~= nil, "reload adds new file")
+
 -- F# compile order -----------------------------------------------------------
 local order_text = [[
 <Project>
@@ -390,6 +403,121 @@ eq(sub.children[1].name, "Beta.fs", "fsproj sub file")
 eq(sub.children[1].rel_path, "Sub/Beta.fs", "fsproj sub rel path")
 
 system = previous_system
+
+-- recursive downward search -------------------------------------------------
+local search_dirs = {
+  ["/repo"] = { "src", "bin", "obj", ".git", "README.md" },
+  ["/repo/src"] = { "App.sln", "nested" },
+  ["/repo/src/nested"] = { "Other.slnx" },
+  ["/repo/bin"] = { "Fake.sln" },
+  ["/repo/obj"] = { "Fake2.sln" },
+  ["/repo/.git"] = { "Hidden.slnx" },
+}
+local search_info = {
+  ["/repo/src"] = { type = "dir" },
+  ["/repo/src/nested"] = { type = "dir" },
+  ["/repo/bin"] = { type = "dir" },
+  ["/repo/obj"] = { type = "dir" },
+  ["/repo/.git"] = { type = "dir" },
+  ["/repo/README.md"] = { type = "file" },
+  ["/repo/src/App.sln"] = { type = "file" },
+  ["/repo/src/nested/Other.slnx"] = { type = "file" },
+  ["/repo/bin/Fake.sln"] = { type = "file" },
+  ["/repo/obj/Fake2.sln"] = { type = "file" },
+}
+system = {
+  list_dir = function(path) return search_dirs[path] end,
+  get_file_info = function(path) return search_info[path] end,
+}
+
+local downward = model.find_solutions_anywhere("/repo")
+eq(#downward, 1, "downward nearest level count")
+eq(downward[1], "/repo/src/App.sln", "downward nearest level path")
+
+search_dirs["/repo/src"] = { "nested" }
+local deeper = model.find_solutions_anywhere("/repo")
+eq(#deeper, 1, "downward deeper level count")
+eq(deeper[1], "/repo/src/nested/Other.slnx", "downward deeper path")
+
+search_dirs["/repo"] = { "Root.sln", "src", "bin" }
+local direct = model.find_solutions_anywhere("/repo")
+eq(#direct, 1, "direct solution wins")
+eq(direct[1], "/repo/Root.sln", "direct solution path")
+
+search_dirs["/repo"] = { "src", "bin", "obj" }
+local too_deep = model.find_solutions_anywhere("/repo", { max_depth = 1 })
+eq(#too_deep, 0, "search depth limit")
+
+search_dirs["/repo/generated"] = { "Generated.sln" }
+search_info["/repo/generated"] = { type = "dir" }
+search_info["/repo/generated/Generated.sln"] = { type = "file" }
+search_dirs["/repo"] = { "src", "generated" }
+local skipped = model.find_solutions_anywhere("/repo", { skip_dirs = { "generated" } })
+eq(#skipped, 1, "custom skip dirs")
+eq(skipped[1], "/repo/src/nested/Other.slnx", "custom skip keeps real solution")
+
+system = nil
+
+-- persistence helpers -------------------------------------------------------
+local root_node = {
+  kind = "solution", key = "root", expanded = true, children = {},
+}
+local project_node = {
+  kind = "project", key = "project:p1", expanded = false,
+  supported = true, loaded = false, children = {}, parent = root_node,
+}
+root_node.children[1] = project_node
+
+local captured = state.capture(root_node, project_node, "solution")
+eq(captured.expanded["root"], true, "state captures root")
+eq(captured.expanded["project:p1"], false, "state captures project")
+eq(captured.selected, "project:p1", "state captures selected")
+eq(captured.panel, "solution", "state captures panel")
+
+state.apply_expansion(root_node, {
+  expanded = { ["root"] = false, ["project:p1"] = true },
+})
+eq(root_node.expanded, false, "state applies root expansion")
+eq(project_node.expanded, true, "state applies project expansion")
+
+local loaded_count = 0
+local function fake_loader(node)
+  loaded_count = loaded_count + 1
+  node.loaded = true
+  node.children = {
+    {
+      kind = "file", name = "Program.cs", abs_path = "/p/Program.cs",
+      expanded = false, children = {}, parent = node,
+    },
+  }
+end
+
+local new_root = {
+  kind = "solution", key = "root", expanded = true, children = {},
+}
+local new_project = {
+  kind = "project", key = "project:p1", expanded = false,
+  supported = true, loaded = false, children = {}, parent = new_root,
+}
+new_root.children[1] = new_project
+
+local selected = state.restore(new_root, {
+  expanded = { ["root"] = true, ["project:p1"] = true },
+  selected = "project:p1",
+}, fake_loader)
+eq(loaded_count, 1, "state restore loads expanded project")
+eq(new_project.loaded, true, "state restore marks loaded")
+eq(new_project.expanded, true, "state restore expands project")
+eq(selected, new_project, "state restore selected project")
+
+local recent_data = { recent = {} }
+state.remember(recent_data, "/a.sln", 2)
+state.remember(recent_data, "/b.sln", 2)
+state.remember(recent_data, "/a.sln", 2)
+eq(recent_data.last_solution, "/a.sln", "recent last solution")
+eq(#recent_data.recent, 2, "recent limit")
+eq(recent_data.recent[1], "/a.sln", "recent move to front")
+eq(recent_data.recent[2], "/b.sln", "recent keeps other")
 
 print(string.format("%d checks, %d failures", checks, failures))
 if failures > 0 then os.exit(1) end

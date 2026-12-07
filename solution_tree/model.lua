@@ -36,6 +36,24 @@ local SOLUTION_EXTS = {
   slnx = true,
 }
 
+local SEARCH_SKIP_DIRS = {
+  ["bin"] = true,
+  ["obj"] = true,
+  [".git"] = true,
+  [".vs"] = true,
+  [".svn"] = true,
+  [".hg"] = true,
+  [".idea"] = true,
+  ["node_modules"] = true,
+  ["packages"] = true,
+  ["testresults"] = true,
+  ["artifacts"] = true,
+  ["dist"] = true,
+  ["build"] = true,
+  ["target"] = true,
+  ["coverage"] = true,
+}
+
 local function trim(s)
   return (s:gsub("^%s+", ""):gsub("%s+$", ""))
 end
@@ -242,27 +260,111 @@ end
 ---Only the first directory that contains .sln files is used.
 ---@param start_dir string
 ---@return string[]
+---Solutions directly in one directory (non-recursive).
+---@param dir string
+---@return string[]
+function model.find_solutions_in_dir(dir)
+  if not dir or not system or not system.list_dir then return {} end
+  local entries = system.list_dir(dir)
+  if not entries then return {} end
+
+  local found = {}
+  for _, name in ipairs(entries) do
+    local ext = name:match("%.([^./\\]+)$")
+    if ext and SOLUTION_EXTS[ext:lower()] then
+      found[#found + 1] = model.join_path(dir, name)
+    end
+  end
+  table.sort(found, function(a, b)
+    return a:lower() < b:lower()
+  end)
+  return found
+end
+
+---Search for solutions below a directory, level by level.
+---Returns all solutions at the shallowest level that contains any.
+---@param start_dir string
+---@param opts table|nil { max_depth, max_dirs, skip_dirs }
+---@return string[]
+function model.find_solutions_below(start_dir, opts)
+  if not start_dir or not system or not system.list_dir then return {} end
+  opts = opts or {}
+  local max_depth = opts.max_depth or 6
+  local max_dirs = opts.max_dirs or 1000
+
+  local skip = {}
+  for name in pairs(SEARCH_SKIP_DIRS) do skip[name] = true end
+  for _, name in ipairs(opts.skip_dirs or {}) do
+    skip[name:lower()] = true
+  end
+
+  local function should_skip(name)
+    local lower = name:lower()
+    return skip[lower] == true or lower:sub(1, 1) == "."
+  end
+
+  local level = {}
+  local entries = system.list_dir(start_dir)
+  if not entries then return {} end
+  for _, name in ipairs(entries) do
+    if not should_skip(name) then
+      local path = model.join_path(start_dir, name)
+      local info = system.get_file_info and system.get_file_info(path)
+      if info and info.type == "dir" then
+        level[#level + 1] = { dir = path, depth = 1 }
+      end
+    end
+  end
+
+  local visited = 0
+  while #level > 0 and visited < max_dirs do
+    local found = {}
+    local next_level = {}
+
+    for _, item in ipairs(level) do
+      if visited >= max_dirs then break end
+      visited = visited + 1
+
+      local names = system.list_dir(item.dir)
+      if names then
+        for _, name in ipairs(names) do
+          local ext = name:match("%.([^./\\]+)$")
+          if ext and SOLUTION_EXTS[ext:lower()] then
+            found[#found + 1] = model.join_path(item.dir, name)
+          elseif item.depth < max_depth and not should_skip(name) then
+            local path = model.join_path(item.dir, name)
+            local info = system.get_file_info and system.get_file_info(path)
+            if info and info.type == "dir" then
+              next_level[#next_level + 1] = { dir = path, depth = item.depth + 1 }
+            end
+          end
+        end
+      end
+    end
+
+    if #found > 0 then
+      table.sort(found, function(a, b)
+        return a:lower() < b:lower()
+      end)
+      return found
+    end
+
+    level = next_level
+  end
+
+  return {}
+end
+
+---Search solutions in a directory and above it (legacy fallback).
+---@param start_dir string
+---@return string[]
 function model.find_solutions(start_dir)
   if not start_dir or not system or not system.list_dir then return {} end
   local dir = model.normalize_path(start_dir)
 
   while true do
-    local entries = system.list_dir(dir)
-    if entries then
-      local found = {}
-      for _, name in ipairs(entries) do
-        local ext = name:match("%.([^./\\]+)$")
-        if ext and SOLUTION_EXTS[ext:lower()] then
-          found[#found + 1] = model.join_path(dir, name)
-        end
-      end
-      if #found > 0 then
-        table.sort(found, function(a, b)
-          return a:lower() < b:lower()
-        end)
-        return found
-      end
-    end
+    local found = model.find_solutions_in_dir(dir)
+    if #found > 0 then return found end
 
     local parent = model.dirname(dir)
     if not parent or parent == dir or parent == "." then break end
@@ -270,6 +372,33 @@ function model.find_solutions(start_dir)
   end
 
   return {}
+end
+
+---Search solutions using the plugin's lookup order:
+---  1. directly in the opened directory;
+---  2. recursively below it (shallowest level wins);
+---  3. in parent directories.
+---@param start_dir string
+---@param opts table|nil
+---@return string[]
+function model.find_solutions_anywhere(start_dir, opts)
+  local direct = model.find_solutions_in_dir(start_dir)
+  if #direct > 0 then return direct end
+
+  local below = model.find_solutions_below(start_dir, opts)
+  if #below > 0 then return below end
+
+  return model.find_solutions(start_dir)
+end
+
+---Whether `path` is inside `base` (or equal to it).
+---@param base string
+---@param path string
+---@return boolean
+function model.path_is_inside(base, path)
+  local relative = model.relative_path(base, path)
+  if not relative then return false end
+  return relative ~= ".." and relative:sub(1, 3) ~= "../"
 end
 
 return model
