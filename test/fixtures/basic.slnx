@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Solution>
+  <Folder Name="/src/">
+    <Folder Name="Nested/">
+      <Project Path="src/Nested/Nested.csproj" />
+    </Folder>
+    <Project Path="src/App/App.csproj" />
+    <Project Path="src/Domain/Domain.fsproj" />
+    <File Path="global.json" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/App.Tests/App.Tests.csproj" />
+  </Folder>
+</Solution>

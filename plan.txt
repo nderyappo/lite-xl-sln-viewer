@@ -1,0 +1,678 @@
+ПЛАН: плагин Solution Tree для Lite XL (.sln / .slnx)
+=======================================================
+
+Рабочая папка проекта: /Users/nderyappo/other/projects/lite-xl-exp
+Референс поведения и парсинга: /Users/nderyappo/other/projects/sln-viewer-go
+Целевая версия Lite XL: 2.1.8 (mod-version 3), macOS, userdir ~/.config/lite-xl
+
+
+1. ЦЕЛЬ
+--------
+Плагин добавляет в боковую панель Lite XL альтернативное дерево — структуру
+.NET-решения (.sln / .slnx), как Solution Explorer в Rider, вместо простого
+списка файлов.
+
+Зафиксированные решения (ответы пользователя):
+  1) Переключение: одна и та же левая панель переключается между обычным
+     TreeView и Solution Tree (не две панели рядом).
+  2) Иконка: в нижнем тулбаре боковой панели, рядом с New/Open/Save/Find/
+     Command/Settings (плагин toolbarview).
+  3) Объём: целиком функциональность sln-viewer-go.
+  4) .slnx: поддерживается сразу, в первой версии.
+  5) Несколько решений: выбор через CommandView (пикер).
+  6) Проектные файлы: поддерживаются только .csproj и .fsproj. Остальные
+     типы проектов не раскрываются в файлы и не участвуют в операциях
+     записи; в дереве могут отображаться как неподдерживаемые узлы.
+  7) Drag & drop: проекты, файлы и папки можно перемещать перетаскиванием,
+     изменения фиксируются в .sln/.slnx/.csproj/.fsproj (см. раздел 18).
+  8) Автопереключение: если в открываемой папке найден ровно один
+     .sln/.slnx, solution tree открывается сразу вместо обычного file tree.
+
+
+2. КАК ЭТО БУДЕТ ВЫГЛЯДЕТЬ
+--------------------------
+Обычный режим:
+  [левая панель: обычное дерево файлов проекта]
+  [нижний тулбар: + иконка "Solution"]
+
+После нажатия иконки панель переключается в режим решения:
+  MyApp.sln
+  ├── src/                        (solution folder)
+  │   ├── MyApp.Api      (C#)     проект, раскрывается в файлы
+  │   │   ├── Controllers/
+  │   │   └── Program.cs
+  │   └── MyApp.Domain   (F#)
+  └── tests/
+      └── MyApp.Tests    (C#)
+  ├── .editorconfig               (solution item, если есть)
+  └── Directory.Build.props
+
+Повторное нажатие иконки возвращает обычное дерево.
+Нижний тулбар остаётся видимым в обоих режимах.
+
+Отличие от sln-viewer-go: там два отдельных пейна (дерево решения + файлы
+выбранного проекта). В Lite XL панель одна, поэтому используется
+Rider-подход: узел проекта раскрывается прямо в дереве решения и лениво
+показывает свои папки/файлы. Семантика парсинга, сортировки, F#-порядка и
+live-update сохраняется.
+
+Проекты можно перетаскивать между solution folders, а файлы и папки —
+между папками проекта или между проектами. Изменения сохраняются в
+.sln/.slnx/.csproj/.fsproj; поддерживаются только C# (.csproj) и F#
+(.fsproj) проекты. Подробности и ограничения — в разделе 18.
+
+
+3. АРХИТЕКТУРА ИНТЕГРАЦИИ С LITE XL
+------------------------------------
+3.1. Переключение внутри панели TreeView
+  - `local treeview = require "plugins.treeview"` возвращает экземпляр
+    TreeView; у него есть `.node` (leaf-нода левой панели) и `.toolbar`
+    (экземпляр toolbarview).
+  - Нода TreeView создаётся как locked ({x=true}), а `Node:add_view()`
+    запрещает добавление в locked-ноду. Поэтому:
+        node.locked = nil
+        node:add_view(solution_view)
+        node.locked = { x = true }
+    Либо прямая вставка в `node.views` + `node:set_active_view(...)`.
+  - У locked-ноды табы не рисуются (`should_show_tabs`), поэтому
+    переключение только через иконку/команду — это и нужно.
+  - Toolbar находится в дочерней ноде ниже и остаётся видимым при любом
+    active_view.
+
+3.2. Иконка в нижнем тулбаре
+  - ToolbarView хранит список `self.toolbar_commands`
+    ({symbol, command}); достаточно добавить элемент:
+        { symbol = "w", command = "solution:toggle" }
+    (`w` — существующий глиф icon_font, две наложенные рамки; если вид
+    не устроит — кастомная отрисовка, см. 3.3).
+  - После добавления пересчитать минимальную ширину панели:
+        toolbar:get_min_width()
+        treeview:set_target_size("x", max(current, min_width))
+    Иначе при узкой панели иконка может не поместиться (each_item
+    прекращает выдачу элементов при выходе за ширину).
+  - Tooltip и hotkey берутся из command/keymap автоматически.
+
+3.3. Fallback для иконки (если готовый глиф не подойдёт)
+  - В bundled icons.ttf доступны только: ! + - 5 6 7 8 9 < > B C D L M P S W X
+    _ d f g i w. Отдельной иконки "solution" нет.
+  - При необходимости переопределить `toolbar.draw` на экземпляре:
+    вызвать оригинальный draw, затем для элемента с полем `custom_draw`
+    закрасить слот фоном и нарисовать свою иконку примитивами
+    (renderer.draw_rect / common.draw_text). Клики продолжат работать,
+    т.к. each_item/on_mouse_* не меняются.
+
+3.4. Команды и клавиши
+  - solution:toggle          — переключить TreeView <-> Solution Tree
+  - solution:pick            — CommandView-пикер решений
+  - solution:refresh         — перепарсить текущее решение
+  - solution:open-current    — открыть решение из активного .sln/.slnx
+  - solution:expand / collapse / open / select — навигация по дереву
+  - Клавиши: ctrl+alt+s (toggle), ctrl+alt+o (pick), ctrl+alt+r (refresh).
+    Точные биндинги уточнить, чтобы не конфликтовать с treeview/ctrl+\\.
+
+3.5. Настройки
+  config.plugins.solution = {
+    width = 220 * SCALE,       -- ширина панели при первом показе
+    auto_detect = true,        -- искать .sln/.slnx в проекте
+    restore_last = true,       -- восстанавливать последнее решение
+    skip_dirs = { "bin", "obj", ".git", ".vs", "node_modules" },
+    show_solution_items = true,
+  }
+
+
+4. МОДЕЛЬ ДАННЫХ
+----------------
+Node:
+  id          number        -- для отрисовки/selection
+  key         string        -- стабильный ключ (GUID/путь), для сохранения
+  kind        "solution" | "folder" | "project" | "file"
+  name        string        -- отображаемое имя
+  path        string        -- путь относительно каталога решения, "/" 
+  abs_path    string        -- абсолютный путь (вычисляется при загрузке)
+  type_label  string        -- "C#" (.csproj), "F#" (.fsproj), ...
+  project_file string       -- абсолютный путь к .csproj/.fsproj
+  project_kind "csproj" | "fsproj" | nil
+  supported   boolean       -- true только для csproj/fsproj
+  children    Node[]
+  parent      Node
+  expanded    boolean
+  loaded      boolean       -- для project/folder: файлы уже прочитаны
+  error       string|nil
+
+Tree:
+  root         Node
+  source_path  string       -- абсолютный путь .sln/.slnx
+  dir          string       -- каталог решения
+  format       "sln" | "slnx"
+  counts       {projects, folders, files}
+  by_key       map<string, Node>
+
+Правила:
+  - Сортировка: сначала папки, затем проекты, затем файлы; внутри —
+    case-insensitive по имени (как в sln-viewer-go).
+  - Стабильные ключи:
+      .sln:  GUID проекта/папки (нормализованный, верхний регистр);
+      .slnx: "project:<path>", "file:<path>", "folder:<parent key>/<name>";
+      project file tree: "file:<abs path>".
+  - Expansion/selection сохраняются по key и переживают live-update.
+  - Пути: `\` -> `/`, схлопывать `.`/`..`, поддержка абсолютных путей и
+    проектов вне каталога решения (../lib/Foo.csproj).
+
+
+5. ПАРСИНГ .sln (текстовый формат)
+-----------------------------------
+Повторить логику sln-viewer-go/src/parse_sln.go:
+  - BOM в первой строке, TrimSpace.
+  - Строки вида:
+      Project("{TYPE-GUID}") = "Name", "rel\path.csproj", "{GUID}"
+    Разбор: type GUID, имя, относительный путь, GUID.
+  - Solution folder: type GUID
+      2150E333-8FDC-42A3-9474-1A3956D46DE8
+      (и legacy 66A26720-8FB5-11D2-AA7E-00C04F688DDE)
+  - Вложенность: GlobalSection(NestedProjects) = preSolution
+      {childGUID} = {parentGUID}
+    Строить после чтения всех Project-блоков; защита от циклов
+    (не делать папку потомком самой себя).
+  - Дубликаты GUID игнорировать.
+  - Нет проектов -> ошибка "no projects found".
+  - Дополнительно (сверх референса): ProjectSection(SolutionItems) =
+    preProject -> строки "path" = "path" добавлять как kind=file
+    (solution items), если show_solution_items.
+  - Поддерживаемые проектные файлы: только .csproj и .fsproj.
+      FAE04EC0-301F-11D3-BF4B-00C04F79EFBC
+      9A19103F-16F7-4668-BE54-9A1E7A4F7556  -> "C#" (csproj)
+      F2A71F9B-5D33-465A-A702-920D77279786  -> "F#" (fsproj)
+  - Остальные типы проектов (.vbproj, .vcxproj, .sqlproj, .esproj, ...)
+    могут отображаться в дереве как неподдерживаемые узлы (label по
+    расширению), но не раскрываются в файлы и не участвуют в drag & drop
+    и записи. Попытка drop на такой узел отклоняется с сообщением.
+
+6. ПАРСИНГ .slnx (XML)
+----------------------
+В Lite XL нет XML-парсера. Написать минимальный толерантный XML-парсер
+(xml.lua):
+  - BOM, декларация <?xml ...?>, комментарии <!-- -->, CDATA.
+  - Открывающие/закрывающие/самозакрывающиеся теги, атрибуты в одинарных
+    и двойных кавычках, экранирование &amp; &lt; &gt; &quot; &apos; и
+    числовые entity.
+  - Игнорировать неизвестные теги/атрибуты, не падать на пробелах.
+  - Результат: дерево узлов {name, attrs, children, text}.
+
+Структура .slnx:
+  <Solution>
+    <Folder Name="/src/">
+      <Folder Name="sub/">
+      <Project Path="src/App/App.csproj" />
+      <File Path="global.json" />
+    </Folder>
+    <Project Path="test/App.Tests/App.Tests.csproj" />
+  </Solution>
+Правила:
+  - Folder Name может содержать "/" и быть многоуровневым; создавать
+    промежуточные папки, схлопывать одинаковые имена (case-insensitive).
+  - Project/File Path -> узлы; дедуп по key.
+  - Нет проектов -> ошибка.
+  - Также читать .fsproj/.csproj через тот же xml.lua.
+
+7. ФАЙЛЫ ПРОЕКТА (ленивое дерево)
+----------------------------------
+  - Раскрываются только .csproj (C#) и .fsproj (F#); остальные проектные
+    узлы остаются листьями (kind=project, supported=false).
+  - При первом раскрытии project-узла читать каталог проекта
+    (dirname от .csproj/.fsproj) через `system.list_dir`.
+  - Вложенные папки читать при раскрытии; кэшировать children и loaded.
+  - Пропускать: bin/, obj/, .git/, .vs/, node_modules/, .DS_Store
+    (список в config.plugins.solution.skip_dirs).
+  - Сортировка: папки перед файлами, затем по имени (case-insensitive).
+  - Для .fsproj — F# compile order (см. п.8).
+  - При повторном раскрытии/обновлении — merge по абсолютному пути:
+    сохранять id, expanded, selected; не пересоздавать всё дерево.
+
+8. F# COMPILE ORDER
+-------------------
+  - Читать .fsproj, искать <Compile Include="..." /> в порядке документа.
+  - Пропускать Include с wildcard/свойствами (* ? $).
+  - Пути абсолютные/относительные от .fsproj; нормализовать.
+  - rank файла = позиция в списке; rank папки = минимальный rank первого
+    файла в ней.
+  - Сортировка внутри проекта: сначала элементы с rank (по rank), затем
+    остальные (папки/файлы) по обычным правилам.
+  - Для не-F# проектов поведение обычное.
+  - Папки, где лежат упорядоченные файлы, должны идти по первому файлу,
+    как в референсе.
+
+9. ПОИСК РЕШЕНИЯ И ПИКЕР
+-------------------------
+  - find_solution(start_dir):
+      1. Проверить start_dir (core.project_dir) на *.sln/*.slnx;
+         если что-то есть — вернуть список;
+      2. Иначе подниматься по родителям до корня; на первом каталоге,
+         где что-то найдено, остановиться и вернуть список.
+  - Если список пуст — дерево решения показывает empty-state
+    "Solution not found" с подсказкой solution:pick.
+  - Если один файл — загрузить сразу и переключить панель на solution view
+    (не оставлять обычный file tree).
+  - Если несколько — открыть CommandView:enter("Open Solution", {...})
+    со списком (имя + относительный путь); submit загружает выбранное.
+    До выбора панель остаётся в обычном режиме.
+  - Дополнительно: recent solutions (последние 10) сверху списка.
+  - При открытии .sln/.slnx как документа — предложить/автоматически
+    загрузить его (solution:open-current).
+
+10. LIVE UPDATES
+-----------------
+  - Свой `local watch = dirwatch.new()`.
+  - Следить за:
+      * файлом решения (изменение -> reparse);
+      * каталогом решения (появление/удаление проектов — для .slnx/папок);
+      * загруженными каталогами проектов (изменение -> перечитать
+        соответствующий узел).
+  - `core.add_thread(function() while true do
+        local changed = watch:check(callback, 0.01, 0.5)
+        coroutine.yield(0.5)
+    end end)`.
+  - Merge: перепарсить во временное дерево, перенести expanded/selected по
+    key, заменить children; при ошибке парсинга оставить старое дерево и
+    показать ошибку в узле/тултипе.
+  - Не дёргать перерисовку без изменений; не сканировать скрытые каталоги.
+
+11. СОХРАНЕНИЕ СОСТОЯНИЯ
+-------------------------
+  - Файл: ~/.config/lite-xl/solution_state.lua (common.serialize).
+  - Хранить:
+      last_solution = "/abs/path/App.sln",
+      recent = { ... },
+      collapsed = { ["<solution path>"] = { ["<key>"] = true } },
+      selected = { ["<solution path>"] = "<key>" },
+      view = "tree" | "solution",
+  - При старте: если restore_last и решение ещё существует — загрузить,
+    восстановить collapsed/selected.
+  - При переключении решений состояние каждого хранится отдельно.
+  - (Адаптация табов sln-viewer-go: в Lite XL один активный solution,
+     переключение через пикер; состояние per-solution сохраняется.)
+
+12. UI / РЕНДЕР
+----------------
+SolutionView : core.view
+  - scrollable = true; анимация ширины как у TreeView (visible/target_size).
+  - Строки: плоский список из раскрытых узлов (each_item).
+  - Отрисовка:
+      * solution/folder: chevron (+/-), иконка папки, имя;
+      * project: chevron, иконка проекта/папки, имя, type_label (dim),
+        относительный путь (dim, опционально);
+      * file: иконка файла, имя; для solution items — тот же вид.
+  - Цвета: style.text / style.dim / style.accent для выбранного; фон
+    style.background2; hover style.line_highlight.
+  - Иконки: style.icon_font (D/d/f и т.п.); type label текстом.
+  - hover/selected, tooltip (полный путь / тип проекта).
+  - Drag & drop (см. раздел 18): подсветка цели/линии вставки, подсветка
+    источника, отмена по Esc, порог начала drag, курсор hand/move.
+  - Клик:
+      * папка/проект — select + toggle expand;
+      * файл — select; double-click или Enter — открыть в редакторе
+        (core.open_doc + core.root_view:open_doc).
+  - Клавиатура: up/down/left/right/enter, pageup/pagedown, home/end.
+  - Контекстное меню (фаза полировки): Open, Reveal in File Tree,
+    Open in System, Copy Path, Refresh.
+  - Empty state и состояние ошибки (нет решения / ошибка парсинга).
+
+13. СТРУКТУРА РЕПОЗИТОРИЯ
+--------------------------
+/Users/nderyappo/other/projects/lite-xl-exp/
+  plan.txt
+  solution_tree/
+    init.lua            -- entry: config, commands, toolbar icon, view toggle,
+                        -- auto-detect, watchers, state
+    view.lua            -- SolutionView: render, scroll, mouse/keys, selection
+    model.lua           -- Node/Tree, sort, keys, merge, state helpers
+    parser_sln.lua      -- .sln
+    parser_slnx.lua     -- .slnx
+    xml.lua             -- минимальный XML-парсер (DOM + source spans)
+    project_files.lua   -- ленивое дерево проекта + F# compile order
+    state.lua           -- persist/restore, recent
+    dnd.lua             -- drag state, drop targets, visual feedback
+    edit_sln.lua        -- .sln: NestedProjects, block order, SolutionItems
+    edit_slnx.lua       -- .slnx: move/reorder элементов Folder/Project/File
+    edit_project.lua    -- csproj/fsproj: Include-пути + Compile order
+    fsops.lua           -- move/rename на диске, конфликты, обновление Doc
+    transaction.lua     -- backup, atomic write, rollback
+  test/
+    run.lua             -- тестовый раннер на чистом Lua
+    fixtures/
+      basic.sln
+      folders.sln
+      basic.slnx
+      nested.slnx
+      fsproj/App.fsproj + файлы
+      dnd/*.sln, *.slnx, *.csproj, *.fsproj
+      ...
+  README.md             -- установка, команды, ограничения
+
+Установка для разработки:
+  ln -s /Users/nderyappo/other/projects/lite-xl-exp/solution_tree \
+        ~/.config/lite-xl/plugins/solution_tree
+  затем core:restart (Ctrl+Alt+R).
+Плагин-подкаталог поддерживается: plugins/solution_tree/init.lua,
+подмодули через require "plugins.solution_tree.*".
+
+14. ЭТАПЫ
+----------
+M1. Скелет и интеграция
+    - init.lua, view.lua с фейковым деревом;
+    - добавление view в ноду treeview, toggle-команда, иконка в тулбаре;
+    - проверка, что обычное дерево и панель не ломаются.
+
+M2. .sln + CommandView-пикер
+    - parser_sln.lua, модель, solution folders, project type labels;
+    - поиск решения, пикер при нескольких;
+    - открытие файлов из дерева.
+
+M3. Файлы проектов + F# порядок
+    - ленивое чтение каталогов, merge, skip_dirs;
+    - project_files.lua, .fsproj Compile order;
+    - навигация мышью/клавиатурой.
+
+M4. .slnx + XML
+    - xml.lua с тестами;
+    - parser_slnx.lua, вложенные Folder/Project/File;
+    - регистрация .slnx в поиске/пикере.
+
+M5. Live updates + persistence
+    - dirwatch, перепарсинг с merge;
+    - solution_state.lua, восстановление expanded/selected/last;
+    - обработка ошибок.
+
+M6. Полировка
+    - контекстное меню, tooltips, empty/error states;
+    - иконки/цвета, настройки;
+    - README, фикстуры, прогон тестов.
+
+M7. Drag & drop + запись изменений (см. раздел 18)
+    - dnd.lua: drag state, drop targets, индикаторы;
+    - edit_sln.lua, edit_slnx.lua: перенос проектов между solution
+      folders и reorder;
+    - edit_project.lua, fsops.lua: перенос файлов/папок на диске и
+      обновление csproj/fsproj;
+    - transaction.lua: backup, atomic write, rollback, подтверждение;
+    - только csproj/fsproj; остальные проекты — read-only.
+
+15. ТЕСТИРОВАНИЕ
+-----------------
+  - Юнит-тесты на чистом Lua (без Lite XL):
+      * .sln: проекты, solution folders, NestedProjects, дубликаты GUID,
+        пути с \, абсолютные пути, solution items;
+      * .slnx: плоский/вложенный, Folder Name с /, File, дедуп;
+      * xml.lua: атрибуты, CDATA, комментарии, entity, битый XML;
+      * модель: сортировка, стабильные ключи, merge сохраняет expanded;
+      * F# порядок: файлы и папки по первому Compile;
+      * edit_sln/edit_slnx: перенос проекта между solution folders,
+        reorder, solution items; сохраняется CRLF/BOM/форматирование;
+      * edit_project: изменение Include-путей для Compile/Content/None/
+        EmbeddedResource/Folder, reorder Compile в fsproj;
+      * fsops: move/rename в temp-каталоге, конфликт имён, перенос
+        папки, case-only rename, откат при ошибке;
+      * transaction: backup -> apply -> rollback.
+  - Интеграционные вручную в Lite XL:
+      * иконка в тулбаре, toggle туда-обратно;
+      * раскрытие проекта, открытие файла;
+      * .sln и .slnx, несколько решений -> пикер;
+      * live update (создать/удалить/переименовать файл);
+      * перезапуск Lite XL -> состояние восстановилось;
+      * drag проекта в solution folder и обратно;
+      * drag файла/папки внутри проекта и между csproj/fsproj;
+      * drag solution item, отмена по Esc, drop на неподдерживаемый проект;
+      * конфликт имён, read-only файл, открытый в редакторе документ;
+      * обычный TreeView, Save/Find/Command продолжают работать.
+
+16. КРИТЕРИИ ГОТОВНОСТИ
+-----------------------
+  - В нижнем тулбаре есть иконка Solution; клик переключает панель.
+  - Solution Tree показывает solution folders, проекты и solution items.
+  - Проект раскрывается в файлы/папки; F# проект учитывает Compile order.
+  - Поддерживаются .sln и .slnx; при нескольких решениях — CommandView.
+  - Работают open file, expand/collapse, клавиатурная навигация.
+  - Live updates и сохранение состояния работают.
+  - Проекты перетаскиваются между solution folders; .sln/.slnx
+    обновляются корректно.
+  - Файлы/папки перетаскиваются внутри проекта и между csproj/fsproj;
+    файлы на диске перемещаются, Include-пути обновляются, F# Compile
+    order сохраняется.
+  - Drag на неподдерживаемый проект/битый путь отклоняется с понятным
+    сообщением; при ошибке выполняется rollback.
+  - Плагин не ломает treeview/toolbarview и их команды.
+  - Тесты парсеров/модели/редакторов/fsops проходят на чистом Lua.
+
+17. ОГРАНИЧЕНИЯ И РИСКИ
+-----------------------
+  - XML-парсер пишем сами: держать его толерантным, покрыть тестами.
+  - Locked-нода не показывает табы: переключение только иконка/команда —
+    это соответствует выбранному UX.
+  - В icons.ttf нет иконки "solution": используем существующий глиф или
+    кастомную отрисовку (п.3.3).
+  - MSBuild-вычисление (условия, свойства, wildcard Include/Remove) не
+    реализуем: файлы проекта берём из ФС + явные Compile Include для F#.
+  - Не переносим из sln-viewer-go app-специфичное: home screen, глобальный
+    индекс решений по диску, табы, UI настроек. Их роль выполняют
+    пикер/recent list, config.plugins.solution и один активный solution.
+  - Очень большие решения: ленивая загрузка, skip_dirs, отсутствие
+    рекурсивного сканирования всего проекта на старте.
+  - Перезагрузка плагина — только core:restart (не переоткрытие файла).
+  - Drag & drop — деструктивная операция: нужны подтверждение, backup,
+    atomic write и rollback; без этого не включать в релиз.
+  - XML-редакторы должны сохранять форматирование/комментарии/CRLF;
+    полная пересборка XML из DOM недопустима.
+  - SDK-style csproj использует неявные globs, legacy csproj — явные
+    Include; нужно поддержать оба случая. Include с MSBuild-свойствами
+    и wildcard не переписываем — операция отклоняется с предупреждением.
+  - F# Compile order семантичен: reorder меняет порядок компиляции;
+    нужна явная индикация и тесты.
+  - Перемещение открытого документа требует doc:set_filename; при
+    несохранённых изменениях — подтверждение/сохранение.
+  - Case-insensitive FS (macOS): case-only rename через промежуточное имя.
+  - Перенос между разными файловыми системами: os.rename может вернуть
+    EXDEV; нужен copy+delete fallback или запрет с сообщением.
+  - Symlink'и, сетевые шары, read-only файлы — отклонять или не трогать.
+
+
+18. DRAG & DROP И ЗАПИСЬ ИЗМЕНЕНИЙ В SLN/SLNX/CSPROJ/FSPROJ
+============================================================
+18.1. Проверка возможности
+---------------------------
+Технически возможно, но это отдельный крупный этап (M7), а не часть
+обычного рендера/парсинга. Ключевые факты:
+
+  - Lite XL отдаёт view события on_mouse_pressed / on_mouse_moved /
+    on_mouse_released; RootView не перехватывает отпускание кнопки, если
+    это не drag вкладки. Значит, свой drag-state в SolutionView сделать
+    можно.
+  - Для перемещения на диске есть os.rename; для каталогов — обход
+    system.list_dir + common.rm / common.mkdirp. Ошибки (EXDEV,
+    read-only, конфликт имён) нужно обрабатывать явно.
+  - Открытые документы можно перепривязать через Doc:set_filename()
+    после успешного rename.
+  - Для .sln запись делается построчно (сохраняем CRLF/BOM/комментарии).
+  - Для .slnx/.csproj/.fsproj нужен XML-парсер с source-span'ами, чтобы
+    менять только нужные фрагменты и не переформатировать файл целиком.
+  - Главная сложность и риск — не UI, а деструктивные операции:
+    перемещение файлов, переписывание Include-путей, F# Compile order,
+    rollback при частичной ошибке.
+
+Вывод: делать можно, но только после стабилизации M2–M6 и с отдельной
+транзакционной моделью. Проектные файлы: только .csproj и .fsproj.
+
+18.2. Матрица операций
+----------------------
+  1) Reorder внутри одного parent (без смены parent):
+     - solution folder / project в .sln/.slnx — порядок блоков/элементов;
+     - файл в fsproj — порядок <Compile Include>;
+     - файл в csproj — порядок item'ов (не влияет на сборку, но
+       сохраняется в файле).
+  2) Project -> другой solution folder (или root):
+     - .sln: изменить {childGUID} = {parentGUID} в NestedProjects;
+     - .slnx: перенести <Project .../> внутрь нужного <Folder>.
+  3) Solution folder -> другой solution folder:
+     - .sln: NestedProjects для GUID папки;
+     - .slnx: вложенность <Folder>.
+  4) File/folder -> другая папка внутри того же проекта:
+     - os.rename на диске;
+     - обновить Include-пути в csproj/fsproj;
+     - для fsproj — сохранить/перестроить порядок Compile.
+  5) File/folder -> другой проект:
+     - os.rename на диске (оба проекта в одном solution root);
+     - обновить Include-пути в обоих csproj/fsproj;
+     - обновить порядок Compile, если затронут fsproj.
+  6) Solution item -> другая solution folder:
+     - os.rename (если файл реально перемещается);
+     - .sln: строки ProjectSection(SolutionItems);
+     - .slnx: элемент <File Path=...>.
+  7) Drop на неподдерживаемый проект (.vbproj/.vcxproj/...) или на
+     проект, который не csproj/fsproj: отклонять с сообщением.
+
+18.3. Правила записи по форматам
+--------------------------------
+.sln:
+  - Правки только построчные, с сохранением исходных EOL (CRLF/LF),
+    BOM, отступов и комментариев.
+  - Перемещение проекта/папки — правка NestedProjects; при отсутствии
+    секции — аккуратное добавление.
+  - Reorder — перестановка целых Project...EndProject блоков.
+  - Solution items — правка строк внутри ProjectSection(SolutionItems).
+  - GUID'ы нормализуются; дубликаты/циклы отклоняются.
+
+.slnx:
+  - DOM + source spans; перенос <Project>/<File> между <Folder> —
+    вырезание/вставка исходных фрагментов.
+  - Reorder — перестановка фрагментов siblings.
+  - Сохранять атрибуты, комментарии, отступы и порядок остальных узлов.
+  - Folder Name с "/" нормализуется; пустые/дублирующиеся папки
+    схлопываются по тем же правилам, что и при чтении.
+
+.csproj:
+  - SDK-style: большинство файлов включено неявными globs; при переносе
+    достаточно os.rename, если нет явных Include.
+  - Legacy / explicit items: обновить Include у Compile, Content, None,
+    EmbeddedResource, Resource, Page, ApplicationDefinition, Folder и
+    других item-типов, где путь совпал.
+  - При наличии Link/DependentUpon/LastGenOutput — обновить связанные
+    значения или отклонить операцию, если связь неоднозначна.
+  - Include с $(), %(), * или ? не переписываем: drop отклоняется с
+    предупреждением "path is generated by MSBuild".
+  - Только csproj; vbproj/vcxproj/sqlproj и т.п. не поддерживаются.
+
+.fsproj:
+  - Compile Include — семантический порядок; при перемещении обновить
+    пути, при reorder — переставить элементы <Compile> в нужном порядке.
+  - Папки в fsproj виртуальные: перемещение папки меняет пути всех
+    входящих файлов; пустые папки в проекте не создаются.
+  - Другие item-типы (None, Content, EmbeddedResource) обновляются так
+    же, как в csproj.
+  - Порядок файлов вне Compile (например, None) не влияет на сборку,
+    но может сохраняться для предсказуемости.
+
+18.4. Файловая система
+----------------------
+  - По умолчанию перемещение разрешено только внутри каталога решения
+    (config.plugins.solution_tree.allow_external_moves = false).
+  - Проверки: target не существует; target не является потомком
+    источника; имя валидно; нет циклов; нет symlink; файл не read-only.
+  - Case-only rename на macOS — через временное имя.
+  - os.rename в пределах одной FS; при EXDEV — либо copy+delete
+    fallback (рекурсивно для папок), либо отказ с сообщением.
+  - После rename обновить открытые Doc через doc:set_filename; если
+    документ dirty — сначала подтверждение/сохранение.
+  - Пропускать bin/obj/.git/.vs/node_modules при рекурсивных переносах?
+    Нет: если пользователь явно переносит папку, переносить всё, кроме
+    служебных каталогов, которые нельзя двигать (лучше отклонить, если
+    внутри есть bin/obj).
+  - Не трогать файлы, которые проект не включает (для legacy csproj) —
+    либо переносить вместе с папкой и обновлять только включённые пути.
+
+18.5. Транзакция и безопасность
+--------------------------------
+  - План операции строится заранее: список файловых move/rename и
+    список правок файлов (path, old_span, new_text).
+  - Показ preview/подтверждения через core.nag_view.
+  - Backup: копия каждого изменяемого .sln/.slnx/.csproj/.fsproj во
+    временный файл рядом (`.solution_tree.bak`).
+  - Запись: temp file в том же каталоге + os.rename (atomic).
+  - При ошибке на любом шаге — rollback: вернуть перемещённые файлы,
+    восстановить backups, переприменить старое дерево.
+  - Успех: удалить backups, перепарсить solution/project, обновить view
+    без потери expanded/selected.
+  - Отдельный dry-run режим для тестов (ничего не пишет на диск).
+
+18.6. UX drag & drop
+---------------------
+  - Порог начала drag (например, 4–6 px), чтобы клик не превращался в
+    перемещение.
+  - Визуальная подсветка:
+      * источник — приглушённый/полупрозрачный;
+      * drop "в папку" — рамка вокруг target;
+      * drop "между" — линия вставки before/after;
+      * невалидный target — красная рамка/курсор not-allowed.
+  - Esc отменяет drag.
+  - Автоскролл при перетаскивании к краю панели.
+  - После drop — краткий status message и перепарсинг.
+  - Мультивыделение и перенос нескольких узлов — не в первой версии.
+
+18.7. Ограничения первой версии DnD
+------------------------------------
+  - Только один активный solution.
+  - Только csproj/fsproj; остальные проекты read-only.
+  - Только перемещение в пределах solution root.
+  - Не поддерживаются Include с MSBuild-свойствами/wildcard.
+  - Нет symlink'ов, сетевых/read-only путей.
+  - Нет полноценного undo-history: только rollback при ошибке.
+  - Нет drag между разными solution-файлами.
+  - Нет мультивыделения.
+
+18.8. Этапы реализации DnD (D1–D5)
+------------------------------------
+  D1. Модель операций и чистые тесты:
+      - move/reorder node в модели;
+      - вычисление новых Include-путей и порядка;
+      - edit_sln / edit_slnx / edit_project на строках/спанах;
+      - тесты на фикстурах, без диска.
+  D2. UI drag state:
+      - drag threshold, drop targets, индикаторы, Esc, автоскролл;
+      - без записи на диск (dry-run).
+  D3. Запись solution:
+      - .sln NestedProjects/order/SolutionItems;
+      - .slnx перенос элементов и reorder;
+      - backup/atomic write.
+  D4. Запись проектов и файловая система:
+      - os.rename/move, конфликты, doc:set_filename;
+      - csproj legacy/explicit + SDK-style;
+      - fsproj Compile order;
+      - rollback.
+  D5. Полировка:
+      - подтверждения, сообщения об ошибках;
+      - тесты на реальных temp-каталогах;
+      - README/ограничения.
+
+18.9. Открытые вопросы (решить перед D1)
+-----------------------------------------
+  1) При перетаскивании файла/папки: реально двигать файл на диске или
+     только менять порядок/группировку в дереве? (рекомендую: реально
+     двигать + обновлять project-файлы).
+  2) Разрешать перенос файлов между разными проектами? (рекомендую: да,
+     в пределах solution root, с обновлением обоих csproj/fsproj).
+  3) Нужен ли перенос solution items вместе с файлом на диске?
+  4) Нужен ли backup-файл постоянно или только на время операции?
+  5) Нужен ли отдельный "Undo last move" в дополнение к rollback?
+  6) Reorder в csproj: сохранять порядок всегда или только для fsproj?
+     (рекомендую: для fsproj — обязательно, для csproj — сохранять, но
+     не считать семантикой).
+
+18.10. Критерии готовности DnD
+-------------------------------
+  - Drag проекта между solution folders меняет .sln/.slnx и после
+    перезапуска структура сохраняется.
+  - Drag файла/папки внутри проекта перемещает файлы на диске и
+    обновляет Include; проект открывается/собирается без ручных правок.
+  - Reorder в fsproj меняет порядок Compile и сохраняется.
+  - Ошибка на любом шаге не оставляет "полу-перемещённое" состояние.
+  - Открытые документы после move указывают на новые пути.
+  - Невалидные drop'ы отклоняются с понятным сообщением.
+  - Есть тесты edit_* и fsops на temp-каталогах.
+

@@ -1,0 +1,349 @@
+-- mod-version:3
+-- SolutionView: a virtual tree view for solution files (.sln/.slnx).
+-- M1: rendering / selection / basic interaction over an in-memory tree.
+local core = require "core"
+local common = require "core.common"
+local style = require "core.style"
+local View = require "core.view"
+
+local SolutionView = View:extend()
+
+function SolutionView:__tostring() return "SolutionView" end
+
+function SolutionView:new()
+  SolutionView.super.new(self)
+  self.scrollable = true
+  self.visible = true
+  self.root = nil
+  self.rows = {}
+  self.selected = nil
+  self.hovered = nil
+  self.empty_message = "No solution loaded"
+  self.cursor_pos = { x = 0, y = 0 }
+  self.target_size = 220 * SCALE
+  self.treeview = nil
+  self.loader = nil
+  self.item_icon_width = 0
+  self.item_text_spacing = 0
+end
+
+local function is_branch(node)
+  return node and node.children and #node.children > 0
+end
+
+local function is_expandable(node)
+  if not node then return false end
+  if is_branch(node) then return true end
+  if node.kind == "project" and node.supported then return true end
+  if node.kind == "folder" and not node.loaded then return true end
+  return false
+end
+
+local function is_container(node)
+  return node and (node.kind == "solution" or node.kind == "folder" or node.kind == "project")
+end
+
+function SolutionView:set_root(root)
+  self.root = root
+  self.hovered = nil
+  self:rebuild_rows()
+  if self.selected then
+    local found = false
+    for _, row in ipairs(self.rows) do
+      if row.node == self.selected then
+        found = true
+        break
+      end
+    end
+    if not found then self.selected = nil end
+  end
+end
+
+function SolutionView:rebuild_rows()
+  self.rows = {}
+  if not self.root then return end
+  local function walk(node, depth)
+    table.insert(self.rows, { node = node, depth = depth })
+    if node.expanded and node.children then
+      for _, child in ipairs(node.children) do
+        walk(child, depth + 1)
+      end
+    end
+  end
+  walk(self.root, 0)
+end
+
+function SolutionView:get_item_height()
+  return style.font:get_height() + style.padding.y
+end
+
+function SolutionView:get_scrollable_size()
+  return #self.rows * self:get_item_height() + self:get_item_height()
+end
+
+function SolutionView:set_target_size(axis, value)
+  -- This view is the active one in a locked, resizable node when it is
+  -- shown. Forward the width to the treeview so both views animate to the
+  -- same panel size.
+  if axis == "x" then
+    self.target_size = value
+    if self.treeview then
+      self.treeview.target_size = value
+    end
+    return true
+  end
+end
+
+function SolutionView:update()
+  -- Keep the width in sync with the treeview: both views live in the same
+  -- locked node, so the active view's size defines the panel width.
+  -- Height is managed by Node:update_layout().
+  if self.treeview then
+    self.size.x = self.treeview.size.x
+  end
+  self.item_icon_width = style.icon_font:get_width("D")
+  self.item_text_spacing = style.icon_font:get_width("f") / 2
+  SolutionView.super.update(self)
+end
+
+function SolutionView:each_item()
+  local ox, oy = self:get_content_offset()
+  local h = self:get_item_height()
+  local i = 0
+  return function()
+    i = i + 1
+    local row = self.rows[i]
+    if row then
+      return row, ox, oy + (i - 1) * h, self.size.x, h
+    end
+  end
+end
+
+function SolutionView:get_node_icon(node)
+  if node.kind == "file" then return "f" end
+  if is_container(node) then
+    return (node.expanded and is_branch(node)) and "D" or "d"
+  end
+  return "f"
+end
+
+function SolutionView:draw_item_background(row, active, hovered, x, y, w, h)
+  if hovered then
+    local hover_color = { table.unpack(style.line_highlight) }
+    hover_color[4] = 160
+    renderer.draw_rect(x, y, w, h, hover_color)
+  elseif active then
+    renderer.draw_rect(x, y, w, h, style.line_highlight)
+  end
+end
+
+function SolutionView:draw_item(row, active, hovered, x, y, w, h)
+  local node = row.node
+  self:draw_item_background(row, active, hovered, x, y, w, h)
+
+  x = x + row.depth * style.padding.x + style.padding.x
+
+  local chevron_color = hovered and style.accent or style.text
+  if is_expandable(node) then
+    common.draw_text(style.icon_font, chevron_color,
+      node.expanded and "-" or "+", nil, x, y, 0, h)
+  end
+  x = x + style.padding.x
+
+  local text_color = (active or hovered) and style.accent or style.text
+  local icon_color = (active or hovered) and style.accent or style.text
+  common.draw_text(style.icon_font, icon_color, self:get_node_icon(node), nil, x, y, 0, h)
+  x = x + self.item_icon_width + self.item_text_spacing
+
+  local name = node.name or ""
+  common.draw_text(style.font, text_color, name, nil, x, y, 0, h)
+
+  if node.kind == "project" and node.type_label and node.type_label ~= "" then
+    x = x + style.font:get_width(name) + style.padding.x
+    common.draw_text(style.font, style.dim, "(" .. node.type_label .. ")", nil, x, y, 0, h)
+  end
+end
+
+function SolutionView:draw()
+  if not self.visible then return end
+  self:draw_background(style.background2)
+
+  if #self.rows == 0 then
+    common.draw_text(style.font, style.dim, self.empty_message,
+      "center", self.position.x, self.position.y, self.size.x, self.size.y)
+    return
+  end
+
+  local top, bottom = self.position.y, self.position.y + self.size.y
+  for row, x, y, w, h in self:each_item() do
+    if y + h >= top and y < bottom then
+      self:draw_item(row,
+        row.node == self.selected,
+        row.node == self.hovered,
+        x, y, w, h)
+    end
+  end
+
+  self:draw_scrollbar()
+end
+
+function SolutionView:row_at(px, py)
+  for row, x, y, w, h in self:each_item() do
+    if px > x and py > y and px <= x + w and py <= y + h then
+      return row
+    end
+  end
+end
+
+function SolutionView:on_mouse_moved(px, py, ...)
+  if not self.visible then return end
+  self.cursor_pos.x, self.cursor_pos.y = px, py
+  if SolutionView.super.on_mouse_moved(self, px, py, ...) then
+    self.hovered = nil
+    return
+  end
+  local row = self:row_at(px, py)
+  self.hovered = row and row.node or nil
+end
+
+function SolutionView:on_mouse_pressed(button, x, y, clicks)
+  if SolutionView.super.on_mouse_pressed(self, button, x, y, clicks) then
+    return true
+  end
+  if button ~= "left" then return end
+
+  local row = self:row_at(x, y)
+  if not row then return end
+
+  self.selected = row.node
+
+  if is_expandable(row.node) then
+    -- Only the first click toggles, so a double click does not toggle twice.
+    if clicks == 1 then
+      self:toggle_node(row.node)
+    end
+  elseif clicks == 2 and (row.node.kind == "file" or row.node.kind == "project") then
+    self:open_node(row.node)
+  end
+  return true
+end
+
+function SolutionView:toggle_node(node)
+  if not node or not is_expandable(node) then return end
+
+  if node.expanded then
+    node.expanded = false
+  else
+    if self.loader and not node.loaded then
+      self.loader(node)
+    end
+    node.expanded = true
+  end
+  self:rebuild_rows()
+end
+
+function SolutionView:row_index(node)
+  for index, row in ipairs(self.rows) do
+    if row.node == node then return index end
+  end
+end
+
+function SolutionView:select_row(index)
+  local row = self.rows[index]
+  if not row then return end
+
+  self.selected = row.node
+  local h = self:get_item_height()
+  local y = (index - 1) * h
+  local top = self.scroll.to.y
+  if y < top then
+    self.scroll.to.y = y
+  elseif y + h > top + self.size.y then
+    self.scroll.to.y = y + h - self.size.y
+  end
+end
+
+function SolutionView:move_selection(delta)
+  if #self.rows == 0 then return end
+  local index = self.selected and self:row_index(self.selected)
+  if not index then
+    index = delta > 0 and 0 or #self.rows + 1
+  end
+  index = math.max(1, math.min(#self.rows, index + delta))
+  self:select_row(index)
+end
+
+function SolutionView:expand_selected()
+  local node = self.selected
+  if not node then
+    if #self.rows > 0 then self:select_row(1) end
+    return
+  end
+
+  if not is_expandable(node) then return end
+  if not node.expanded then
+    self:toggle_node(node)
+    return
+  end
+
+  local index = self:row_index(node)
+  local next_row = index and self.rows[index + 1]
+  local row = index and self.rows[index]
+  if next_row and row and next_row.depth == row.depth + 1 then
+    self:select_row(index + 1)
+  end
+end
+
+function SolutionView:collapse_selected()
+  local node = self.selected
+  if not node then return end
+
+  if node.expanded and is_expandable(node) then
+    self:toggle_node(node)
+    return
+  end
+
+  local parent = node.parent
+  if parent and parent ~= self.root then
+    local index = self:row_index(parent)
+    if index then self:select_row(index) end
+  end
+end
+
+function SolutionView:open_selected()
+  local node = self.selected
+  if not node then return end
+  if is_expandable(node) then
+    self:toggle_node(node)
+  else
+    self:open_node(node)
+  end
+end
+
+function SolutionView:open_path(filename)
+  if not filename or filename == "" then return end
+  if not common.is_absolute_path(filename) then
+    if not core.project_dir then return end
+    filename = core.project_dir .. PATHSEP .. filename
+  end
+  if not system.get_file_info(filename) then return end
+
+  if core.last_active_view and core.active_view == self then
+    core.set_active_view(core.last_active_view)
+  end
+  core.root_view:open_doc(core.open_doc(filename))
+end
+
+function SolutionView:open_node(node)
+  if not node then return end
+  if node.kind == "project" then
+    if node.supported and node.abs_path then
+      self:open_path(node.abs_path)
+    end
+    return
+  end
+  if node.kind ~= "file" then return end
+  self:open_path(node.abs_path or node.path)
+end
+
+return SolutionView

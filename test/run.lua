@@ -1,0 +1,395 @@
+-- Parser/model tests for the solution_tree plugin. Run with:
+--   lua test/run.lua
+local script = arg and arg[0] or "test/run.lua"
+local root = script:gsub("[/\\]test[/\\][^/\\]+$", "")
+if root == script or root == "" then root = "." end
+
+package.preload["plugins.solution_tree.model"] = function()
+  return assert(loadfile(root .. "/solution_tree/model.lua"))()
+end
+package.preload["plugins.solution_tree.parser_sln"] = function()
+  return assert(loadfile(root .. "/solution_tree/parser_sln.lua"))()
+end
+package.preload["plugins.solution_tree.project_files"] = function()
+  return assert(loadfile(root .. "/solution_tree/project_files.lua"))()
+end
+package.preload["plugins.solution_tree.xml"] = function()
+  return assert(loadfile(root .. "/solution_tree/xml.lua"))()
+end
+package.preload["plugins.solution_tree.parser_slnx"] = function()
+  return assert(loadfile(root .. "/solution_tree/parser_slnx.lua"))()
+end
+
+local model = require "plugins.solution_tree.model"
+local parser = require "plugins.solution_tree.parser_sln"
+local parser_slnx = require "plugins.solution_tree.parser_slnx"
+local project_files = require "plugins.solution_tree.project_files"
+local xml = require "plugins.solution_tree.xml"
+
+local failures = 0
+local checks = 0
+
+local function check(condition, message, ...)
+  checks = checks + 1
+  if not condition then
+    failures = failures + 1
+    io.write("FAIL: ", string.format(message, ...), "\n")
+  end
+end
+
+local function eq(actual, expected, message)
+  check(actual == expected, "%s (expected %q, got %q)",
+    message or "value", tostring(expected), tostring(actual))
+end
+
+local function child(node, name)
+  if not node then return nil end
+  for _, item in ipairs(node.children) do
+    if item.name == name then return item end
+  end
+end
+
+-- normalize_path -------------------------------------------------------------
+eq(model.normalize_path("src\\App\\App.csproj"), "src/App/App.csproj", "backslashes")
+eq(model.normalize_path("a/./b/../c"), "a/c", "dot segments")
+eq(model.normalize_path("../x"), "../x", "leading parent")
+eq(model.normalize_path("/a/../b"), "/b", "absolute dot segments")
+eq(model.normalize_path("C:\\foo\\..\\bar"), "C:/bar", "windows drive")
+
+-- relative_path --------------------------------------------------------------
+eq(model.relative_path("/a/b", "/a/c/d"), "../c/d", "relative sibling")
+eq(model.relative_path("/a/b", "/a/b"), ".", "relative same")
+
+-- solution label mapping -----------------------------------------------------
+eq(model.type_label_for_path("src/App/App.csproj"), "C#", "csproj label")
+eq(model.type_label_for_path("src/Domain/Domain.fsproj"), "F#", "fsproj label")
+eq(model.project_kind_from_path("x.csproj"), "csproj", "csproj kind")
+eq(model.project_kind_from_path("x.fsproj"), "fsproj", "fsproj kind")
+eq(model.project_kind_from_path("x.vbproj"), nil, "vbproj unsupported")
+
+-- basic .sln ----------------------------------------------------------------
+local fixture = root .. "/test/fixtures/basic.sln"
+local tree = assert(parser.parse(fixture))
+eq(tree.counts.projects, 3, "project count")
+eq(tree.counts.folders, 2, "folder count")
+eq(tree.counts.files, 1, "file count")
+eq(#tree.root.children, 2, "root children")
+
+local src = child(tree.root, "src")
+local tests = child(tree.root, "tests")
+check(src and src.kind == "folder", "src is folder")
+check(tests and tests.kind == "folder", "tests is folder")
+eq(tree.root.children[1].name, "src", "folders sorted by name")
+
+local app = child(src, "App")
+local domain = child(src, "Domain")
+local global_json = child(src, "global.json")
+local app_tests = child(tests, "App.Tests")
+
+check(app and app.kind == "project", "App is project")
+check(domain and domain.kind == "project", "Domain is project")
+check(app_tests and app_tests.kind == "project", "App.Tests is project")
+check(global_json and global_json.kind == "file", "global.json is file")
+
+eq(app.type_label, "C#", "App label")
+eq(domain.type_label, "F#", "Domain label")
+eq(app.path, "src/App/App.csproj", "App path")
+eq(domain.path, "src/Domain/Domain.fsproj", "Domain path")
+eq(app.supported, true, "App supported")
+eq(domain.supported, true, "Domain supported")
+eq(app.abs_path, model.join_path(tree.dir, "src/App/App.csproj"), "App abs path")
+
+check(app.parent == src, "App parent is src")
+check(domain.parent == src, "Domain parent is src")
+check(app_tests.parent == tests, "App.Tests parent is tests")
+check(global_json.parent == src, "global.json parent is src")
+eq(src.children[1].name, "App", "projects sorted before files")
+eq(src.children[2].name, "Domain", "second project")
+
+-- XML parser ----------------------------------------------------------------
+local xml_text = '<?xml version="1.0"?><Solution><Folder Name="/src/"><Project Path="a.csproj"/></Folder></Solution>'
+local xml_doc = assert(xml.parse(xml_text))
+eq(xml_doc.name, "Solution", "xml root")
+eq(#xml_doc.children, 1, "xml root children")
+local xml_folder = xml_doc.children[1]
+eq(xml_folder.name, "Folder", "xml folder")
+eq(xml_folder.attrs.Name, "/src/", "xml folder attr")
+local xml_project = xml_folder.children[1]
+eq(xml_project.name, "Project", "xml project")
+eq(xml_project.attrs.Path, "a.csproj", "xml project attr")
+eq(xml_project.self_closing, true, "xml self closing")
+
+local span_text = '<a x="1">hi</a>'
+local span_node = assert(xml.parse(span_text))
+eq(span_text:sub(span_node.start_pos, span_node.open_end_pos), '<a x="1">', "xml open span")
+eq(span_text:sub(span_node.attr_spans.x.value_start, span_node.attr_spans.x.value_end), "1", "xml attr span")
+eq(span_node.text, "hi", "xml text")
+eq(span_text:sub(span_node.close_start_pos, span_node.end_pos), "</a>", "xml close span")
+
+local entity_node = assert(xml.parse([=[<r a='&lt;x&gt;'><!-- <ignored/> --><b><![CDATA[1<2]]></b>tail</r>]=]))
+eq(entity_node.attrs.a, "<x>", "xml entities")
+eq(#entity_node.children, 1, "xml comments ignored")
+eq(entity_node.children[1].text, "1<2", "xml CDATA")
+check(entity_node.text:find("tail", 1, true) ~= nil, "xml text after child")
+
+local bom_xml = assert(xml.parse("\239\187\191<r><a/></r>"))
+eq(bom_xml.name, "r", "xml BOM")
+
+-- .slnx ---------------------------------------------------------------------
+local slnx = assert(parser_slnx.parse(root .. "/test/fixtures/basic.slnx"))
+eq(slnx.counts.projects, 4, "slnx project count")
+eq(slnx.counts.folders, 3, "slnx folder count")
+eq(slnx.counts.files, 1, "slnx file count")
+eq(#slnx.root.children, 2, "slnx root children")
+
+local slnx_src = child(slnx.root, "src")
+local slnx_tests = child(slnx.root, "tests")
+local slnx_nested = child(slnx_src, "Nested")
+local slnx_app = child(slnx_src, "App")
+local slnx_domain = child(slnx_src, "Domain")
+local slnx_global = child(slnx_src, "global.json")
+local slnx_tests_project = child(slnx_tests, "App.Tests")
+
+check(slnx_src and slnx_src.kind == "folder", "slnx src folder")
+check(slnx_nested and slnx_nested.kind == "folder", "slnx nested folder")
+check(slnx_tests_project and slnx_tests_project.kind == "project", "slnx tests project")
+eq(slnx_nested.parent, slnx_src, "slnx nested parent")
+eq(child(slnx_nested, "Nested").parent, slnx_nested, "slnx nested project parent")
+eq(slnx_app.type_label, "C#", "slnx App label")
+eq(slnx_domain.type_label, "F#", "slnx Domain label")
+eq(slnx_app.path, "src/App/App.csproj", "slnx App path")
+check(slnx_global and slnx_global.kind == "file", "slnx global file")
+
+local bom_slnx = assert(parser_slnx.parse_text("\239\187\191" .. [[
+<Solution><Project Path="App.csproj" /></Solution>
+]], "/tmp/bom.slnx"))
+eq(bom_slnx.counts.projects, 1, "slnx BOM")
+
+local multi_folder = assert(parser_slnx.parse_text([[
+<Solution>
+  <Folder Name="/one/two/">
+    <Project Path="src/App/App.csproj" />
+  </Folder>
+</Solution>
+]], "/tmp/multi.slnx"))
+local one = child(multi_folder.root, "one")
+local two = one and child(one, "two")
+check(one and two, "slnx multi segment folders")
+eq(multi_folder.counts.folders, 2, "slnx multi folder count")
+eq(child(two, "App").parent, two, "slnx multi folder project parent")
+
+local duplicate_slnx = assert(parser_slnx.parse_text([[
+<Solution>
+  <Folder Name="a"><Project Path="App.csproj" /></Folder>
+  <Folder Name="b"><Project Path="App.csproj" /></Folder>
+</Solution>
+]], "/tmp/dup.slnx"))
+eq(duplicate_slnx.counts.projects, 1, "slnx duplicate project ignored")
+
+local no_projects_slnx, no_projects_err = parser_slnx.parse_text([[
+<Solution><Folder Name="empty" /></Solution>
+]], "/tmp/none.slnx")
+check(no_projects_slnx == nil, "slnx without projects rejected")
+check(type(no_projects_err) == "string" and no_projects_err:find("no projects"), "slnx no projects error")
+
+-- BOM -----------------------------------------------------------------------
+local file = assert(io.open(fixture, "rb"))
+local raw = file:read("*a")
+file:close()
+local bom_tree = assert(parser.parse_text("\239\187\191" .. raw, fixture))
+eq(bom_tree.counts.projects, 3, "BOM project count")
+
+-- nested solution folders ----------------------------------------------------
+local nested_text = [[
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "rootFolder", "rootFolder", "{A1111111-1111-1111-1111-111111111111}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "childFolder", "childFolder", "{A2222222-2222-2222-2222-222222222222}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Deep", "rootFolder\childFolder\Deep.csproj", "{A3333333-3333-3333-3333-333333333333}"
+EndProject
+Global
+	GlobalSection(NestedProjects) = preSolution
+		{A2222222-2222-2222-2222-222222222222} = {A1111111-1111-1111-1111-111111111111}
+		{A3333333-3333-3333-3333-333333333333} = {A2222222-2222-2222-2222-222222222222}
+	EndGlobalSection
+EndGlobal
+]]
+local nested_tree = assert(parser.parse_text(nested_text, "/tmp/nested.sln"))
+local root_folder = child(nested_tree.root, "rootFolder")
+local child_folder = child(root_folder, "childFolder")
+check(root_folder and child_folder, "nested folders exist")
+eq(child_folder.parent, root_folder, "child folder parent")
+eq(child(child_folder, "Deep").parent, child_folder, "deep project parent")
+
+-- unsupported project types remain visible but unsupported -------------------
+local vcx_text = [[
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "Native", "native\native.vcxproj", "{44444444-4444-4444-4444-444444444444}"
+EndProject
+]]
+local vcx = assert(parser.parse_text(vcx_text, "/tmp/native.sln"))
+local native = vcx.root.children[1]
+eq(native.kind, "project", "vcx project kind")
+eq(native.supported, false, "vcx unsupported")
+eq(native.project_kind, nil, "vcx project_kind")
+
+-- no projects ---------------------------------------------------------------
+local empty_tree, empty_err = parser.parse_text("Global\nEndGlobal\n", "/tmp/empty.sln")
+check(empty_tree == nil, "empty solution rejected")
+check(type(empty_err) == "string" and empty_err:find("no projects"), "empty error message")
+
+-- duplicate GUIDs -----------------------------------------------------------
+local dup_text = [[
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "App", "App.csproj", "{55555555-5555-5555-5555-555555555555}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "AppAgain", "Again.csproj", "{55555555-5555-5555-5555-555555555555}"
+EndProject
+]]
+local dup = assert(parser.parse_text(dup_text, "/tmp/dup.sln"))
+eq(dup.counts.projects, 1, "duplicate GUID ignored")
+eq(dup.root.children[1].name, "App", "first duplicate wins")
+
+-- find_solutions with a fake filesystem -------------------------------------
+local previous_system = system
+local directories = {
+  ["/work/proj"] = { "notes.txt", "Zed.sln", "App.sln", "Beta.slnx" },
+  ["/work"] = {},
+  ["/"] = {},
+}
+system = {
+  list_dir = function(path) return directories[path] end,
+}
+local found = model.find_solutions("/work/proj")
+eq(#found, 3, "found three solutions")
+eq(found[1], "/work/proj/App.sln", "solutions sorted")
+eq(found[2], "/work/proj/Beta.slnx", "solutions sorted 2")
+eq(found[3], "/work/proj/Zed.sln", "solutions sorted 3")
+
+directories["/work/proj"] = { "notes.txt" }
+directories["/work"] = { "Root.sln" }
+local ancestor = model.find_solutions("/work/proj")
+eq(#ancestor, 1, "ancestor solution found")
+eq(ancestor[1], "/work/Root.sln", "ancestor path")
+system = previous_system
+
+-- project file tree ----------------------------------------------------------
+local project_dirs = {
+  ["/proj"] = { "Models", "Program.cs", "bin", ".DS_Store", "App.csproj" },
+  ["/proj/Models"] = { "Sub", "User.cs" },
+  ["/proj/Models/Sub"] = {},
+  ["/proj/bin"] = { "Debug" },
+}
+local project_info = {
+  ["/proj"] = { type = "dir" },
+  ["/proj/Models"] = { type = "dir" },
+  ["/proj/bin"] = { type = "dir" },
+  ["/proj/Models/Sub"] = { type = "dir" },
+  ["/proj/App.csproj"] = { type = "file" },
+  ["/proj/Program.cs"] = { type = "file" },
+  ["/proj/Models/User.cs"] = { type = "file" },
+  ["/proj/.DS_Store"] = { type = "file" },
+}
+system = {
+  list_dir = function(path) return project_dirs[path] end,
+  get_file_info = function(path) return project_info[path] end,
+}
+
+local cs_project = {
+  kind = "project",
+  name = "App",
+  abs_path = "/proj/App.csproj",
+  project_kind = "csproj",
+  supported = true,
+  children = {},
+  loaded = false,
+  expanded = false,
+}
+check(project_files.ensure_loaded(cs_project, {}), "csproj loaded")
+eq(cs_project.loaded, true, "csproj loaded flag")
+eq(#cs_project.children, 3, "csproj children count")
+eq(cs_project.children[1].name, "Models", "folder first")
+eq(cs_project.children[1].kind, "folder", "Models is folder")
+eq(cs_project.children[2].name, "App.csproj", "files sorted 1")
+eq(cs_project.children[3].name, "Program.cs", "files sorted 2")
+check(child(cs_project, "bin") == nil, "bin skipped")
+check(child(cs_project, ".DS_Store") == nil, "DS_Store skipped")
+
+local models = child(cs_project, "Models")
+check(project_files.ensure_loaded(models, {}), "folder loaded")
+eq(#models.children, 2, "folder children count")
+eq(models.children[1].name, "Sub", "nested folder first")
+eq(models.children[2].name, "User.cs", "nested file")
+eq(models.children[2].rel_path, "Models/User.cs", "nested relative path")
+eq(models.children[2].abs_path, "/proj/Models/User.cs", "nested abs path")
+
+-- F# compile order -----------------------------------------------------------
+local order_text = [[
+<Project>
+  <!-- <Compile Include="Comment.fs" /> -->
+  <ItemGroup>
+    <Compile Include="Zeta.fs" />
+    <Compile Include="Alpha.fs" />
+    <Compile Include="Sub\Beta.fs" />
+    <Compile Include="$(Generated)\Ignored.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+</Project>
+]]
+local order = project_files.fsharp_compile_order_text(order_text, "/fs")
+eq(#order, 4, "compile order count")
+eq(order[1], "/fs/Zeta.fs", "compile order 1")
+eq(order[2], "/fs/Alpha.fs", "compile order 2")
+eq(order[3], "/fs/Sub/Beta.fs", "compile order 3")
+eq(order[4], "/fs/Program.fs", "compile order 4")
+
+local fs_dirs = {
+  ["/fs"] = { "Alpha.fs", "Zeta.fs", "Program.fs", "Other.fs", "Sub", "Empty", "bin", "App.fsproj" },
+  ["/fs/Sub"] = { "Beta.fs" },
+  ["/fs/Empty"] = {},
+  ["/fs/bin"] = {},
+}
+local fs_info = {
+  ["/fs/Sub"] = { type = "dir" },
+  ["/fs/Empty"] = { type = "dir" },
+  ["/fs/bin"] = { type = "dir" },
+  ["/fs/Alpha.fs"] = { type = "file" },
+  ["/fs/Zeta.fs"] = { type = "file" },
+  ["/fs/Program.fs"] = { type = "file" },
+  ["/fs/Other.fs"] = { type = "file" },
+  ["/fs/App.fsproj"] = { type = "file" },
+  ["/fs/Sub/Beta.fs"] = { type = "file" },
+}
+system = {
+  list_dir = function(path) return fs_dirs[path] end,
+  get_file_info = function(path) return fs_info[path] end,
+}
+
+local fs_project = {
+  kind = "project",
+  name = "FSharp",
+  abs_path = "/fs/App.fsproj",
+  project_kind = "fsproj",
+  supported = true,
+  children = {},
+  loaded = false,
+  expanded = false,
+}
+project_files.set_compile_order(fs_project, order)
+check(project_files.ensure_loaded(fs_project, {}), "fsproj loaded")
+
+local expected = {
+  "Zeta.fs", "Alpha.fs", "Sub", "Program.fs", "Empty", "App.fsproj", "Other.fs",
+}
+eq(#fs_project.children, #expected, "fsproj children count")
+for index, name in ipairs(expected) do
+  eq(fs_project.children[index].name, name, "fsproj order " .. index)
+end
+
+local sub = child(fs_project, "Sub")
+check(project_files.ensure_loaded(sub, {}), "fsproj sub loaded")
+eq(sub.children[1].name, "Beta.fs", "fsproj sub file")
+eq(sub.children[1].rel_path, "Sub/Beta.fs", "fsproj sub rel path")
+
+system = previous_system
+
+print(string.format("%d checks, %d failures", checks, failures))
+if failures > 0 then os.exit(1) end
