@@ -65,6 +65,7 @@ local function add_project(tree, parent, raw_path)
 
   tree.by_key[key] = node
   tree.counts.projects = tree.counts.projects + 1
+  return node
 end
 
 local function add_file(tree, parent, raw_path)
@@ -80,6 +81,7 @@ local function add_file(tree, parent, raw_path)
 
   tree.by_key[key] = node
   tree.counts.files = tree.counts.files + 1
+  return node
 end
 
 local function walk(tree, parent, element)
@@ -87,19 +89,24 @@ local function walk(tree, parent, element)
   for _, child in ipairs(element.children) do
     if child.name == "Folder" then
       local folder = ensure_folder(tree, parent, child.attrs.Name)
+      if folder and folder ~= parent and not folder.xml_element then
+        folder.xml_element = child
+      end
       walk(tree, folder, child)
     end
   end
 
   for _, child in ipairs(element.children) do
     if child.name == "Project" then
-      add_project(tree, parent, child.attrs.Path)
+      local project = add_project(tree, parent, child.attrs.Path)
+      if project then project.xml_element = child end
     end
   end
 
   for _, child in ipairs(element.children) do
     if child.name == "File" then
-      add_file(tree, parent, child.attrs.Path)
+      local file = add_file(tree, parent, child.attrs.Path)
+      if file then file.xml_element = child end
     end
   end
 end
@@ -121,6 +128,7 @@ function parser.parse_text(text, source_path)
   end
 
   local tree = model.new_tree(source_path)
+  tree.root.xml_element = document
   walk(tree, tree.root, document)
 
   if tree.counts.projects == 0 then

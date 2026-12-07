@@ -22,6 +22,15 @@ end
 package.preload["plugins.solution_tree.state"] = function()
   return assert(loadfile(root .. "/solution_tree/state.lua"))()
 end
+package.preload["plugins.solution_tree.edit_project"] = function()
+  return assert(loadfile(root .. "/solution_tree/edit_project.lua"))()
+end
+package.preload["plugins.solution_tree.edit_sln"] = function()
+  return assert(loadfile(root .. "/solution_tree/edit_sln.lua"))()
+end
+package.preload["plugins.solution_tree.edit_slnx"] = function()
+  return assert(loadfile(root .. "/solution_tree/edit_slnx.lua"))()
+end
 
 local model = require "plugins.solution_tree.model"
 local parser = require "plugins.solution_tree.parser_sln"
@@ -29,6 +38,9 @@ local parser_slnx = require "plugins.solution_tree.parser_slnx"
 local project_files = require "plugins.solution_tree.project_files"
 local state = require "plugins.solution_tree.state"
 local xml = require "plugins.solution_tree.xml"
+local edit_project = require "plugins.solution_tree.edit_project"
+local edit_sln = require "plugins.solution_tree.edit_sln"
+local edit_slnx = require "plugins.solution_tree.edit_slnx"
 
 local failures = 0
 local checks = 0
@@ -518,6 +530,109 @@ eq(recent_data.last_solution, "/a.sln", "recent last solution")
 eq(#recent_data.recent, 2, "recent limit")
 eq(recent_data.recent[1], "/a.sln", "recent move to front")
 eq(recent_data.recent[2], "/b.sln", "recent keeps other")
+
+-- project include path updates ---------------------------------------------
+local csproj_text = [[
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <Compile Include="Old\File.cs" />
+    <Compile Include="Old\Nested\A.cs" />
+    <None Include="Other\File.txt" />
+    <Compile Remove="Old\Removed.cs" />
+  </ItemGroup>
+</Project>
+]]
+local one_file, one_count = edit_project.move_include_text(
+  csproj_text, "Old/File.cs", "New/File.cs")
+eq(one_count, 1, "edit_project file count")
+check(one_file:find('Include="New\\File.cs"', 1, true) ~= nil, "edit_project file path")
+check(one_file:find('Include="Old\\Nested\\A.cs"', 1, true) ~= nil, "edit_project untouched")
+
+local moved_folder, folder_count = edit_project.move_include_text(
+  csproj_text, "Old", "New")
+eq(folder_count, 3, "edit_project folder count")
+check(moved_folder:find('Include="New\\File.cs"', 1, true) ~= nil, "edit_project folder file")
+check(moved_folder:find('Include="New\\Nested\\A.cs"', 1, true) ~= nil, "edit_project folder nested")
+check(moved_folder:find('Remove="New\\Removed.cs"', 1, true) ~= nil, "edit_project remove")
+check(moved_folder:find('Include="Other\\File.txt"', 1, true) ~= nil, "edit_project other untouched")
+
+local slash_text = '<Project><Compile Include="Old/File.cs" /></Project>'
+local slash_new, slash_count = edit_project.move_include_text(
+  slash_text, "Old", "New")
+eq(slash_count, 1, "edit_project slash count")
+check(slash_new:find('Include="New/File.cs"', 1, true) ~= nil, "edit_project slash preserved")
+
+local invalid_new, invalid_count, invalid_err = edit_project.move_include_text(
+  "<Project><Compile Include='x'></Project>", "Old", "New")
+check(invalid_new == nil or invalid_count == 0, "edit_project malformed input")
+
+-- .sln NestedProjects edits ------------------------------------------------
+local source_guid = "11111111-1111-1111-1111-111111111111"
+local folder_guid = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
+local other_folder = "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"
+local sln_text = "Microsoft Visual Studio Solution File\r\n"
+  .. "Global\r\n"
+  .. "\tGlobalSection(NestedProjects) = preSolution\r\n"
+  .. "\t\t{" .. source_guid .. "} = {" .. folder_guid .. "}\r\n"
+  .. "\tEndGlobalSection\r\n"
+  .. "EndGlobal\r\n"
+
+local moved_sln = assert(edit_sln.move_text(sln_text, source_guid, other_folder))
+check(moved_sln:find("{" .. source_guid .. "} = {" .. other_folder .. "}", 1, true) ~= nil,
+  "edit_sln new mapping")
+check(moved_sln:find("{" .. source_guid .. "} = {" .. folder_guid .. "}", 1, true) == nil,
+  "edit_sln old mapping removed")
+check(moved_sln:find("\r\n", 1, true) ~= nil, "edit_sln CRLF")
+
+local root_sln = assert(edit_sln.move_text(sln_text, source_guid, nil))
+check(root_sln:find(source_guid, 1, true) == nil, "edit_sln root removes mapping")
+
+local no_section = "Global\r\nEndGlobal\r\n"
+local added_section = assert(edit_sln.move_text(no_section, source_guid, other_folder))
+check(added_section:find("GlobalSection(NestedProjects)", 1, true) ~= nil,
+  "edit_sln adds section")
+check(added_section:find("{" .. source_guid .. "} = {" .. other_folder .. "}", 1, true) ~= nil,
+  "edit_sln adds mapping")
+
+-- .slnx element moves -------------------------------------------------------
+local slnx_text = [[
+<Solution>
+  <Folder Name="/a/">
+    <Project Path="App.csproj" />
+  </Folder>
+  <Folder Name="/b/">
+    <File Path="readme.md" />
+  </Folder>
+</Solution>
+]]
+local slnx_doc = assert(xml.parse(slnx_text))
+local folder_a = slnx_doc.children[1]
+local folder_b = slnx_doc.children[2]
+local project_el = folder_a.children[1]
+local moved_xml = assert(edit_slnx.move_element_text(slnx_text, project_el, folder_b))
+local moved_tree = assert(parser_slnx.parse_text(moved_xml, "/tmp/moved.slnx"))
+local new_a = child(moved_tree.root, "a")
+local new_b = child(moved_tree.root, "b")
+check(child(new_a, "App") == nil, "edit_slnx removed from source")
+check(child(new_b, "App") ~= nil, "edit_slnx added to target")
+
+local self_closing_text = [[
+<Solution>
+  <Folder Name="/a/">
+    <Project Path="App.csproj" />
+  </Folder>
+  <Folder Name="/b/" />
+</Solution>
+]]
+local self_doc = assert(xml.parse(self_closing_text))
+local self_moved = assert(edit_slnx.move_element_text(
+  self_closing_text, self_doc.children[1].children[1], self_doc.children[2]))
+local self_tree = assert(parser_slnx.parse_text(self_moved, "/tmp/self.slnx"))
+local self_b = child(self_tree.root, "b")
+check(child(self_b, "App") ~= nil, "edit_slnx self-closing target")
+
+local cycle_err = edit_slnx.move_element_text(slnx_text, folder_a, project_el)
+check(cycle_err == nil, "edit_slnx rejects moving into a child")
 
 print(string.format("%d checks, %d failures", checks, failures))
 if failures > 0 then os.exit(1) end

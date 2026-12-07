@@ -22,7 +22,10 @@ expanded/selected between restarts.
 - a single solution found during open is shown immediately in solution view;
 - multiple solutions use a `CommandView` picker;
 - live updates: solution file and loaded project folders are watched;
-- persistent expansion/selection/recent solutions.
+- persistent expansion/selection/recent solutions;
+- drag & drop: move projects between solution folders and move files/folders
+  inside the same project, updating `.sln/.slnx/.csproj/.fsproj` on disk;
+- configurable single-click / double-click file opening.
 
 ## Requirements
 
@@ -47,10 +50,11 @@ reopen the application.
 - if there is exactly one `.sln`/`.slnx`, the solution tree opens automatically;
 - otherwise use the toolbar icon or `Cmd+Option+S` to toggle the panel, and
   `Cmd+Option+O` to pick a solution;
-- click a project/folder to expand it, double-click a file (or press `Enter`)
-  to open it;
-- right-click for the context menu: Open, Copy Path, Open in System, Refresh,
-  Pick Solution.
+- click a project/folder to expand it; by default a single click on a file
+  opens it (configurable via `open_on_single_click`);
+- drag a project onto a solution folder to move it, or drag a file/folder onto
+  another folder/project inside the same project to move it on disk;
+- right-click for the context menu: Open, Copy Path, Refresh, Pick Solution.
 
 ### Key bindings
 
@@ -80,6 +84,12 @@ config.plugins.solution_tree = {
 
   -- status bar tooltips with full paths
   show_tooltips = true,
+
+  -- one click opens a file (false = double-click only)
+  open_on_single_click = true,
+
+  -- ask before drag & drop moves
+  confirm_moves = true,
 
   -- recursive search limits
   search_max_depth = 6,
@@ -111,12 +121,17 @@ shown in the solution tree but are not expanded and are read-only.
 
 ## Limitations
 
-- drag & drop and writing changes back to `.sln/.slnx/.csproj/.fsproj` are not
-  implemented yet (planned as the next milestone);
+- drag & drop reorders are not supported yet: a drop always moves an item into
+  a container (project/folder), not before/after a sibling;
+- files/folders can be moved only inside the same project; cross-project moves
+  are rejected for now;
+- solution items (`<File>`/SolutionItems) are not moved by drag & drop yet;
+- `Link`, `DependentUpon` and other MSBuild metadata are not rewritten;
 - MSBuild conditions, properties and wildcard includes are not evaluated;
 - symlinks and network filesystems are not specifically handled;
 - the solution tree is an alternative view inside the existing treeview panel,
-  not a separate dock.
+  not a separate dock;
+- drag & drop has rollback-on-error but no undo history.
 
 ## Development
 
@@ -125,7 +140,8 @@ lua test/run.lua
 ```
 
 Tests cover `.sln`/`.slnx` parsing, XML helpers, solution search order, F#
-compile order, lazy project tree, reload/merge and persisted state helpers.
+compile order, lazy project tree, reload/merge, persisted state helpers and
+formatting-preserving edits for `.sln`/`.slnx`/`.csproj`/`.fsproj`.
 
 ```
 solution_tree/
@@ -137,6 +153,12 @@ solution_tree/
   xml.lua             small tolerant XML parser (DOM + source spans)
   project_files.lua   lazy project tree + F# compile order
   state.lua           persisted expansion/selection/recent
+  dnd.lua             drag & drop validation and move operations
+  edit_sln.lua        .sln NestedProjects edits
+  edit_slnx.lua       .slnx XML element moves
+  edit_project.lua    csproj/fsproj Include path updates
+  fsops.lua           filesystem move + open document path updates
+  transaction.lua     backup / atomic write / rollback
 test/
   run.lua
   fixtures/

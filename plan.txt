@@ -312,11 +312,12 @@ SolutionView : core.view
     источника, отмена по Esc, порог начала drag, курсор hand/move.
   - Клик:
       * папка/проект — select + toggle expand;
-      * файл — select; double-click или Enter — открыть в редакторе
-        (core.open_doc + core.root_view:open_doc).
+      * файл — select; по умолчанию single click открывает в редакторе
+        (config.plugins.solution_tree.open_on_single_click = true),
+        double-click/Enter тоже открывают.
   - Клавиатура: up/down/left/right/enter, pageup/pagedown, home/end.
   - Контекстное меню (фаза полировки): Open, Reveal in File Tree,
-    Open in System, Copy Path, Refresh.
+    Copy Path, Refresh, Pick Solution.
   - Empty state и состояние ошибки (нет решения / ошибка парсинга).
 
 13. СТРУКТУРА РЕПОЗИТОРИЯ

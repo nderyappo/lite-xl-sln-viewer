@@ -9,6 +9,7 @@ local dirwatch = require "core.dirwatch"
 local keymap = require "core.keymap"
 local style = require "core.style"
 local ContextMenu = require "core.contextmenu"
+local dnd = require "plugins.solution_tree.dnd"
 local model = require "plugins.solution_tree.model"
 local parser_sln = require "plugins.solution_tree.parser_sln"
 local parser_slnx = require "plugins.solution_tree.parser_slnx"
@@ -32,6 +33,10 @@ config.plugins.solution_tree.auto_show_single =
   config.plugins.solution_tree.auto_show_single ~= false
 config.plugins.solution_tree.show_tooltips =
   config.plugins.solution_tree.show_tooltips ~= false
+config.plugins.solution_tree.open_on_single_click =
+  config.plugins.solution_tree.open_on_single_click ~= false
+config.plugins.solution_tree.confirm_moves =
+  config.plugins.solution_tree.confirm_moves ~= false
 config.plugins.solution_tree.search_max_depth =
   config.plugins.solution_tree.search_max_depth or 6
 config.plugins.solution_tree.search_max_dirs =
@@ -364,6 +369,13 @@ end, {
   ["solution:open"] = function() solution_view:open_selected() end,
 })
 
+command.add(function()
+  return solution_view ~= nil and core.active_view == solution_view
+    and solution_view.drag ~= nil
+end, {
+  ["solution:cancel-drag"] = function() solution_view:cancel_drag() end,
+})
+
 local function context_node(require_path)
   if not solution_view or core.active_view ~= solution_view then return nil end
   local node = solution_view.hovered or solution_view.selected
@@ -400,18 +412,6 @@ command.add(function() return context_node(true) end, {
     system.set_clipboard(path)
     core.status_view:show_message("i", style.text, "Copied path")
   end,
-
-  ["solution:open-in-system"] = function(node)
-    local path = node_path(node)
-    if not path then return end
-    if PLATFORM == "Windows" then
-      system.exec(string.format("start \"\" %q", path))
-    elseif PLATFORM == "Mac OS X" or tostring(PLATFORM):find("Mac") then
-      system.exec(string.format("open %q", path))
-    elseif PLATFORM == "Linux" or tostring(PLATFORM):find("BSD") then
-      system.exec(string.format("xdg-open %q", path))
-    end
-  end,
 })
 
 keymap.add_direct {
@@ -427,6 +427,7 @@ keymap.add {
   ["left"] = "solution:collapse",
   ["right"] = "solution:expand",
   ["return"] = "solution:open",
+  ["escape"] = "solution:cancel-drag",
 }
 
 local function add_context_menu()
@@ -440,7 +441,6 @@ local function add_context_menu()
     { text = "Open", command = "solution:open-node" },
     ContextMenu.DIVIDER,
     { text = "Copy Path", command = "solution:copy-path" },
-    { text = "Open in System", command = "solution:open-in-system" },
   })
 
   menu:register(function()
@@ -633,8 +633,21 @@ local function setup()
   solution_view.target_size = config.plugins.solution_tree.width
   solution_view.loader = load_node
   solution_view.tooltips = config.plugins.solution_tree.show_tooltips
+  solution_view.open_on_single_click =
+    config.plugins.solution_tree.open_on_single_click
   solution_view.on_change = function()
     mark_dirty()
+  end
+  solution_view.can_drop = dnd.can_move
+  solution_view.on_drop = function(source, target)
+    dnd.request_move(source, target, current_tree, {
+      confirm = config.plugins.solution_tree.confirm_moves,
+      on_done = function(ok)
+        if ok and current_tree then
+          load_solution(current_tree.source_path, { panel = "keep" })
+        end
+      end,
+    })
   end
 
   -- The treeview leaf is locked, and Node:add_view() refuses locked nodes.

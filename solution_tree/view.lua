@@ -26,6 +26,12 @@ function SolutionView:new()
   self.treeview = nil
   self.loader = nil
   self.on_change = nil
+  self.can_drop = nil
+  self.on_drop = nil
+  self.open_on_single_click = true
+  self.drag = nil
+  self.drop_target = nil
+  self.drag_threshold = 5 * SCALE
   self.item_icon_width = 0
   self.item_text_spacing = 0
 end
@@ -155,6 +161,14 @@ function SolutionView:draw_item_background(row, active, hovered, x, y, w, h)
   end
 end
 
+function SolutionView:draw_drop_box(x, y, w, h, color)
+  local thickness = math.max(1, math.ceil(SCALE))
+  renderer.draw_rect(x, y, w, thickness, color)
+  renderer.draw_rect(x, y + h - thickness, w, thickness, color)
+  renderer.draw_rect(x, y, thickness, h, color)
+  renderer.draw_rect(x + w - thickness, y, thickness, h, color)
+end
+
 function SolutionView:draw_item(row, active, hovered, x, y, w, h)
   local node = row.node
   self:draw_item_background(row, active, hovered, x, y, w, h)
@@ -215,6 +229,15 @@ function SolutionView:draw()
         row.node == self.selected,
         row.node == self.hovered,
         x, y, w, h)
+
+      if self.drag and self.drag.active and row.node == self.drag.node then
+        local dim = { table.unpack(style.background3) }
+        dim[4] = 140
+        renderer.draw_rect(x, y, w, h, dim)
+      end
+      if row.node == self.drop_target then
+        self:draw_drop_box(x, y, w, h, style.accent)
+      end
     end
   end
 
@@ -254,19 +277,84 @@ function SolutionView:update_hover(node)
   end
 end
 
+function SolutionView:cancel_drag()
+  if self.drag then
+    self.drag = nil
+    self.drop_target = nil
+    core.request_cursor("arrow")
+    core.redraw = true
+  end
+end
+
 function SolutionView:on_mouse_left()
+  self:cancel_drag()
   self:update_hover(nil)
 end
 
 function SolutionView:on_mouse_moved(px, py, ...)
   if not self.visible then return end
   self.cursor_pos.x, self.cursor_pos.y = px, py
+
   if SolutionView.super.on_mouse_moved(self, px, py, ...) then
-    self:update_hover(nil)
+    if not self.drag then self:update_hover(nil) end
     return
   end
+
+  if self.drag then
+    local drag = self.drag
+    if not drag.active then
+      local dx, dy = px - drag.x, py - drag.y
+      if dx * dx + dy * dy >= self.drag_threshold * self.drag_threshold then
+        drag.active = true
+        self:update_hover(nil)
+      end
+    end
+
+    if drag.active then
+      if py < self.position.y + style.font:get_height() then
+        self.scroll.to.y = math.max(0, self.scroll.to.y - self:get_item_height())
+      elseif py > self.position.y + self.size.y - style.font:get_height() then
+        self.scroll.to.y = self.scroll.to.y + self:get_item_height()
+      end
+
+      local row = self:row_at(px, py)
+      local target = row and row.node or nil
+      if target == drag.node then target = nil end
+      if target and target.kind == "file" then target = target.parent end
+      if target and self.can_drop and not self.can_drop(drag.node, target) then
+        target = nil
+      end
+
+      self.drop_target = target
+      core.request_cursor(target and "hand" or "arrow")
+      core.redraw = true
+    end
+    return
+  end
+
   local row = self:row_at(px, py)
   self:update_hover(row and row.node or nil)
+end
+
+function SolutionView:handle_click(row, clicks)
+  if not row then return end
+  local node = row.node
+
+  if node.kind == "file" then
+    if (self.open_on_single_click and clicks == 1) or clicks == 2 then
+      self:open_node(node)
+    end
+    return
+  end
+
+  if node.kind == "project" and clicks == 2 then
+    self:open_node(node)
+    return
+  end
+
+  if is_expandable(node) then
+    if clicks == 1 then self:toggle_node(node) end
+  end
 end
 
 function SolutionView:on_mouse_pressed(button, x, y, clicks)
@@ -279,15 +367,36 @@ function SolutionView:on_mouse_pressed(button, x, y, clicks)
   if not row then return end
 
   self.selected = row.node
+  self.drag = {
+    node = row.node,
+    row = row,
+    x = x,
+    y = y,
+    clicks = clicks,
+    active = false,
+  }
+  return true
+end
 
-  if is_expandable(row.node) then
-    -- Only the first click toggles, so a double click does not toggle twice.
-    if clicks == 1 then
-      self:toggle_node(row.node)
+function SolutionView:on_mouse_released(button, x, y, ...)
+  SolutionView.super.on_mouse_released(self, button, x, y, ...)
+  if button ~= "left" or not self.drag then return end
+
+  local drag = self.drag
+  local target = self.drop_target
+  self.drag = nil
+  self.drop_target = nil
+  core.request_cursor("arrow")
+  core.redraw = true
+
+  if drag.active then
+    if target and self.on_drop then
+      self.on_drop(drag.node, target)
     end
-  elseif clicks == 2 and (row.node.kind == "file" or row.node.kind == "project") then
-    self:open_node(row.node)
+    return true
   end
+
+  self:handle_click(self:row_at(x, y), drag.clicks)
   return true
 end
 
