@@ -18,7 +18,9 @@ function SolutionView:new()
   self.rows = {}
   self.selected = nil
   self.hovered = nil
+  self.empty_title = "Solution Tree"
   self.empty_message = "No solution loaded"
+  self.tooltips = true
   self.cursor_pos = { x = 0, y = 0 }
   self.target_size = 220 * SCALE
   self.treeview = nil
@@ -52,7 +54,7 @@ end
 
 function SolutionView:set_root(root)
   self.root = root
-  self.hovered = nil
+  self:update_hover(nil)
   self:rebuild_rows()
   if self.selected then
     local found = false
@@ -108,6 +110,15 @@ function SolutionView:update()
   if self.treeview then
     self.size.x = self.treeview.size.x
   end
+  if self.hovered and core.root_view and core.root_view.mouse then
+    local mouse = core.root_view.mouse
+    local inside = mouse.x >= self.position.x
+      and mouse.x < self.position.x + self.size.x
+      and mouse.y >= self.position.y
+      and mouse.y < self.position.y + self.size.y
+    if not inside then self:update_hover(nil) end
+  end
+
   self.item_icon_width = style.icon_font:get_width("D")
   self.item_text_spacing = style.icon_font:get_width("f") / 2
   SolutionView.super.update(self)
@@ -176,8 +187,24 @@ function SolutionView:draw()
   self:draw_background(style.background2)
 
   if #self.rows == 0 then
-    common.draw_text(style.font, style.dim, self.empty_message,
-      "center", self.position.x, self.position.y, self.size.x, self.size.y)
+    local lh = style.font:get_height()
+    local pad = style.padding.y
+    local title = self.empty_title
+    local message = self.empty_message
+    local total = (title and title ~= "" and lh or 0)
+      + (message and message ~= "" and lh or 0)
+      + (title and message and title ~= "" and message ~= "" and pad or 0)
+    local y = self.position.y + math.max(0, (self.size.y - total) / 2)
+
+    if title and title ~= "" then
+      common.draw_text(style.font, style.text, title,
+        "center", self.position.x, y, self.size.x, lh)
+      y = y + lh + pad
+    end
+    if message and message ~= "" then
+      common.draw_text(style.font, style.dim, message,
+        "center", self.position.x, y, self.size.x, lh)
+    end
     return
   end
 
@@ -202,15 +229,44 @@ function SolutionView:row_at(px, py)
   end
 end
 
+function SolutionView:node_tooltip(node)
+  if not node then return end
+  local path = node.abs_path or node.path
+  if path and path ~= "" then
+    local label = node.type_label
+    if node.kind == "project" and node.supported == false then
+      label = (label or "Project") .. ", unsupported"
+    end
+    return label and label ~= "" and (path .. "  (" .. label .. ")") or path
+  end
+  return node.name
+end
+
+function SolutionView:update_hover(node)
+  if node == self.hovered then return end
+  self.hovered = node
+
+  if not core.status_view then return end
+  if self.tooltips and node then
+    core.status_view:show_tooltip(self:node_tooltip(node))
+  else
+    core.status_view:remove_tooltip()
+  end
+end
+
+function SolutionView:on_mouse_left()
+  self:update_hover(nil)
+end
+
 function SolutionView:on_mouse_moved(px, py, ...)
   if not self.visible then return end
   self.cursor_pos.x, self.cursor_pos.y = px, py
   if SolutionView.super.on_mouse_moved(self, px, py, ...) then
-    self.hovered = nil
+    self:update_hover(nil)
     return
   end
   local row = self:row_at(px, py)
-  self.hovered = row and row.node or nil
+  self:update_hover(row and row.node or nil)
 end
 
 function SolutionView:on_mouse_pressed(button, x, y, clicks)
@@ -347,6 +403,9 @@ function SolutionView:open_node(node)
   if node.kind == "project" then
     if node.supported and node.abs_path then
       self:open_path(node.abs_path)
+    elseif core.status_view then
+      core.status_view:show_message("!", style.warn,
+        "Unsupported project type: " .. (node.type_label or "unknown"))
     end
     return
   end

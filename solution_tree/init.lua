@@ -7,6 +7,8 @@ local command = require "core.command"
 local config = require "core.config"
 local dirwatch = require "core.dirwatch"
 local keymap = require "core.keymap"
+local style = require "core.style"
+local ContextMenu = require "core.contextmenu"
 local model = require "plugins.solution_tree.model"
 local parser_sln = require "plugins.solution_tree.parser_sln"
 local parser_slnx = require "plugins.solution_tree.parser_slnx"
@@ -26,6 +28,10 @@ config.plugins.solution_tree.width =
   config.plugins.solution_tree.width or 220 * SCALE
 config.plugins.solution_tree.restore_last =
   config.plugins.solution_tree.restore_last ~= false
+config.plugins.solution_tree.auto_show_single =
+  config.plugins.solution_tree.auto_show_single ~= false
+config.plugins.solution_tree.show_tooltips =
+  config.plugins.solution_tree.show_tooltips ~= false
 config.plugins.solution_tree.search_max_depth =
   config.plugins.solution_tree.search_max_depth or 6
 config.plugins.solution_tree.search_max_dirs =
@@ -115,8 +121,9 @@ local function toggle_view()
   end
 end
 
-local function set_empty(message)
+local function set_empty(message, title)
   if not solution_view then return end
+  solution_view.empty_title = title or "Solution Tree"
   solution_view.empty_message = message or "No solution loaded"
   solution_view:set_root(nil)
 end
@@ -159,7 +166,7 @@ local function load_solution(path, opts)
 
   local parser = parser_for(path)
   if not parser then
-    set_empty("Unsupported solution format")
+    set_empty("Unsupported solution format", "Cannot open solution")
     core.error("solution_tree: unsupported solution format: %s", tostring(path))
     return false
   end
@@ -178,7 +185,7 @@ local function load_solution(path, opts)
       core.warn("solution_tree: %s", tostring(err))
       return false
     end
-    set_empty("Cannot load solution")
+    set_empty(tostring(err), "Cannot load solution")
     core.error("solution_tree: %s", tostring(err))
     return false
   end
@@ -253,7 +260,8 @@ end
 local function pick_solution(candidates)
   candidates = candidates or {}
   if #candidates == 0 then
-    set_empty("No .sln/.slnx found - use solution:pick")
+    set_empty("No .sln/.slnx found. Put a solution into the project folder or press Cmd+Option+O.",
+      "No solution found")
     return
   end
 
@@ -292,7 +300,7 @@ end
 
 local function find_and_pick()
   if not core.project_dir then
-    set_empty("Open a project folder first")
+    set_empty("Open a project folder first", "Solution Tree")
     return
   end
 
@@ -306,24 +314,29 @@ end
 
 local function autodetect()
   if not core.project_dir then
-    set_empty("Open a project folder first")
+    set_empty("Open a project folder first", "Solution Tree")
     return
   end
 
-  if config.plugins.solution_tree.restore_last and persisted.last_solution then
+  local settings = config.plugins.solution_tree
+  local single_panel = settings.auto_show_single and "solution" or "keep"
+
+  if settings.restore_last and persisted.last_solution then
     local last = persisted.last_solution
     if system.get_file_info(last) and model.path_is_inside(core.project_dir, last) then
-      if load_solution(last, { panel = "solution" }) then return end
+      if load_solution(last, { panel = single_panel }) then return end
     end
   end
 
   local candidates = find_candidates()
   if #candidates == 0 then
-    set_empty("No .sln/.slnx found - use solution:pick")
+    set_empty("No .sln/.slnx found. Put a solution into the project folder or press Cmd+Option+O.",
+      "No solution found")
   elseif #candidates == 1 then
-    load_solution(candidates[1], { panel = "solution" })
+    load_solution(candidates[1], { panel = single_panel })
   else
-    set_empty(string.format("%d solutions found - run solution:pick", #candidates))
+    set_empty(string.format("%d solutions found. Press Cmd+Option+O to choose.",
+      #candidates), "Multiple solutions")
   end
 end
 
@@ -351,6 +364,56 @@ end, {
   ["solution:open"] = function() solution_view:open_selected() end,
 })
 
+local function context_node(require_path)
+  if not solution_view or core.active_view ~= solution_view then return nil end
+  local node = solution_view.hovered or solution_view.selected
+  if not node then return nil end
+  if require_path and not (node.abs_path or node.path
+      or (node.kind == "solution" and current_tree)) then
+    return nil
+  end
+  return node
+end
+
+local function node_path(node)
+  if not node then return nil end
+  if node.kind == "solution" and current_tree then
+    return current_tree.source_path
+  end
+  return node.abs_path or node.path
+end
+
+command.add(function() return context_node(false) end, {
+  ["solution:open-node"] = function(node)
+    if node.kind == "file" then
+      solution_view:open_node(node)
+    else
+      solution_view:toggle_node(node)
+    end
+  end,
+})
+
+command.add(function() return context_node(true) end, {
+  ["solution:copy-path"] = function(node)
+    local path = node_path(node)
+    if not path then return end
+    system.set_clipboard(path)
+    core.status_view:show_message("i", style.text, "Copied path")
+  end,
+
+  ["solution:open-in-system"] = function(node)
+    local path = node_path(node)
+    if not path then return end
+    if PLATFORM == "Windows" then
+      system.exec(string.format("start \"\" %q", path))
+    elseif PLATFORM == "Mac OS X" or tostring(PLATFORM):find("Mac") then
+      system.exec(string.format("open %q", path))
+    elseif PLATFORM == "Linux" or tostring(PLATFORM):find("BSD") then
+      system.exec(string.format("xdg-open %q", path))
+    end
+  end,
+})
+
 keymap.add_direct {
   ["cmd+option+s"] = "solution:toggle",
   ["cmd+option+o"] = "solution:pick",
@@ -365,6 +428,28 @@ keymap.add {
   ["right"] = "solution:expand",
   ["return"] = "solution:open",
 }
+
+local function add_context_menu()
+  local menu = treeview and treeview.contextmenu
+  if not menu then return end
+
+  menu:register(function()
+    if not solution_view or core.active_view ~= solution_view then return false end
+    return solution_view.hovered ~= nil or solution_view.selected ~= nil
+  end, {
+    { text = "Open", command = "solution:open-node" },
+    ContextMenu.DIVIDER,
+    { text = "Copy Path", command = "solution:copy-path" },
+    { text = "Open in System", command = "solution:open-in-system" },
+  })
+
+  menu:register(function()
+    return solution_view ~= nil and core.active_view == solution_view
+  end, {
+    { text = "Refresh Solution", command = "solution:refresh" },
+    { text = "Pick Solution...", command = "solution:pick" },
+  })
+end
 
 local function add_toolbar_button()
   local toolbar = treeview and treeview.toolbar
@@ -547,6 +632,7 @@ local function setup()
   solution_view.treeview = treeview
   solution_view.target_size = config.plugins.solution_tree.width
   solution_view.loader = load_node
+  solution_view.tooltips = config.plugins.solution_tree.show_tooltips
   solution_view.on_change = function()
     mark_dirty()
   end
@@ -564,6 +650,7 @@ local function setup()
   if previous then core.set_active_view(previous) end
 
   add_toolbar_button()
+  add_context_menu()
 
   watched_project_dir = core.project_dir
   autodetect()
