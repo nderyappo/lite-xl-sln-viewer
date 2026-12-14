@@ -31,6 +31,7 @@ function SolutionView:new()
   self.open_on_single_click = true
   self.drag = nil
   self.drop_target = nil
+  self.drop_position = nil
   self.drag_threshold = 5 * SCALE
   self.item_icon_width = 0
   self.item_text_spacing = 0
@@ -223,7 +224,22 @@ function SolutionView:draw()
   end
 
   local top, bottom = self.position.y, self.position.y + self.size.y
-  for row, x, y, w, h in self:each_item() do
+  local item_h = self:get_item_height()
+  local ox, oy = self:get_content_offset()
+  if item_h <= 0 then
+    self:draw_scrollbar()
+    return
+  end
+  -- Only iterate rows that can actually be on screen. This matters for large
+  -- solutions, where the old loop walked every row on every frame.
+  local first = math.max(1, math.floor((top - oy) / item_h) + 1)
+  local last = math.min(#self.rows, math.floor((bottom - oy - 1) / item_h) + 1)
+
+  for i = first, last do
+    local row = self.rows[i]
+    local x = ox
+    local y = oy + (i - 1) * item_h
+    local w, h = self.size.x, item_h
     if y + h >= top and y < bottom then
       self:draw_item(row,
         row.node == self.selected,
@@ -236,7 +252,14 @@ function SolutionView:draw()
         renderer.draw_rect(x, y, w, h, dim)
       end
       if row.node == self.drop_target then
-        self:draw_drop_box(x, y, w, h, style.accent)
+        if self.drop_position == "before" or self.drop_position == "after" then
+          local thickness = math.max(2, math.ceil(SCALE))
+          local line_y = self.drop_position == "before" and y or (y + h - thickness)
+          local indent = row.depth * style.padding.x
+          renderer.draw_rect(x + indent, line_y, w - indent, thickness, style.accent)
+        else
+          self:draw_drop_box(x, y, w, h, style.accent)
+        end
       end
     end
   end
@@ -245,11 +268,22 @@ function SolutionView:draw()
 end
 
 function SolutionView:row_at(px, py)
-  for row, x, y, w, h in self:each_item() do
-    if px > x and py > y and px <= x + w and py <= y + h then
-      return row
-    end
-  end
+  if #self.rows == 0 then return nil end
+
+  local h = self:get_item_height()
+  if h <= 0 then return nil end
+
+  local ox, oy = self:get_content_offset()
+  if px <= ox or px > ox + self.size.x then return nil end
+  if py <= oy then return nil end
+
+  -- Rows have a fixed height, so the index can be computed directly instead
+  -- of walking the whole tree on every mouse move.
+  local index = math.ceil((py - oy) / h)
+  local row = self.rows[index]
+  if not row then return nil end
+
+  return row, ox, oy + (index - 1) * h, self.size.x, h
 end
 
 function SolutionView:node_tooltip(node)
@@ -281,6 +315,7 @@ function SolutionView:cancel_drag()
   if self.drag then
     self.drag = nil
     self.drop_target = nil
+    self.drop_position = nil
     core.request_cursor("arrow")
     core.redraw = true
   end
@@ -317,15 +352,42 @@ function SolutionView:on_mouse_moved(px, py, ...)
         self.scroll.to.y = self.scroll.to.y + self:get_item_height()
       end
 
-      local row = self:row_at(px, py)
+      local row, _, row_y, _, row_h = self:row_at(px, py)
       local target = row and row.node or nil
+      local position
+
       if target == drag.node then target = nil end
-      if target and target.kind == "file" then target = target.parent end
-      if target and self.can_drop and not self.can_drop(drag.node, target) then
-        target = nil
+
+      if target then
+        if drag.node.kind == "file" and target.kind == "file" then
+          position = (py < row_y + row_h / 2) and "before" or "after"
+        else
+          position = "inside"
+        end
+
+        -- Dropping a file onto a file in another folder keeps the old
+        -- move-into-folder behavior instead of reordering.
+        if drag.node.kind == "file" and target.kind == "file"
+            and self.can_drop and not self.can_drop(drag.node, target, position) then
+          target = target.parent
+          position = "inside"
+        end
+
+        -- Dropping a non-file source onto a file means dropping into its
+        -- parent folder. File-on-file before/after is a reorder and must
+        -- keep the file as the target.
+        if target and target.kind == "file" and position == "inside" then
+          target = target.parent
+          position = "inside"
+        end
+
+        if target and self.can_drop and not self.can_drop(drag.node, target, position) then
+          target = nil
+        end
       end
 
       self.drop_target = target
+      self.drop_position = target and position or nil
       core.request_cursor(target and "hand" or "arrow")
       core.redraw = true
     end
@@ -384,14 +446,16 @@ function SolutionView:on_mouse_released(button, x, y, ...)
 
   local drag = self.drag
   local target = self.drop_target
+  local position = self.drop_position
   self.drag = nil
   self.drop_target = nil
+  self.drop_position = nil
   core.request_cursor("arrow")
   core.redraw = true
 
   if drag.active then
     if target and self.on_drop then
-      self.on_drop(drag.node, target)
+      self.on_drop(drag.node, target, position)
     end
     return true
   end

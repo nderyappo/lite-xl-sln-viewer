@@ -42,12 +42,47 @@ local function notify(icon, color, text)
   end
 end
 
----Check whether a drag from source to target can be applied.
+---Check whether a file can be reordered relative to another file in the
+---same folder of an F# project.
 ---@param source table
 ---@param target table
 ---@return boolean ok
 ---@return string|nil reason
-function dnd.can_move(source, target)
+function dnd.can_reorder(source, target)
+  if not source or not target or source == target then
+    return false, "choose another target"
+  end
+  if source.kind ~= "file" or target.kind ~= "file" then
+    return false, "only files can be reordered"
+  end
+  if not source.abs_path or not target.abs_path then
+    return false, "source has no filesystem path"
+  end
+
+  local source_project = find_project(source)
+  local target_project = find_project(target)
+  if not source_project or source_project ~= target_project then
+    return false, "moving between different projects is not supported yet"
+  end
+  if source_project.project_kind ~= "fsproj" then
+    return false, "reordering is supported only for F# projects"
+  end
+  -- Cross-folder drops are allowed: the file is physically moved into the
+  -- target folder and inserted at the requested compile-order position.
+  return true
+end
+
+---Check whether a drag from source to target can be applied.
+---@param source table
+---@param target table
+---@param position string|nil "inside" (default), "before" or "after"
+---@return boolean ok
+---@return string|nil reason
+function dnd.can_move(source, target, position)
+  position = position or "inside"
+  if position == "before" or position == "after" then
+    return dnd.can_reorder(source, target)
+  end
   if not source or not target or source == target then
     return false, "choose another target"
   end
@@ -226,6 +261,112 @@ local function perform_real_move(source, target)
   return true
 end
 
+local function perform_reorder(source, target, position)
+  local project = find_project(source)
+  local target_project = find_project(target)
+  if not project or not project.abs_path or project ~= target_project then
+    return false, "project is not available"
+  end
+  if project.project_kind ~= "fsproj" then
+    return false, "reordering is supported only for F# projects"
+  end
+  if not source.abs_path or not target.abs_path then
+    return false, "cannot resolve item paths"
+  end
+
+  local project_dir = model.dirname(project.abs_path)
+  local old_abs = source.abs_path
+  local target_abs = target.abs_path
+  local old_rel = model.relative_path(project_dir, old_abs)
+  local target_rel = model.relative_path(project_dir, target_abs)
+  if not old_rel or not target_rel
+      or old_rel:sub(1, 3) == "../"
+      or target_rel:sub(1, 3) == "../" then
+    return false, "item is outside the project directory"
+  end
+
+  -- Reordering across folders also moves the file into the target folder.
+  local target_dir = model.dirname(target_abs)
+  local new_abs = model.join_path(target_dir, model.basename(old_abs))
+  local new_rel = model.relative_path(project_dir, new_abs)
+  if not new_rel or new_rel:sub(1, 3) == "../" then
+    return false, "target is outside the project directory"
+  end
+  local moving = not model.path_equal(new_abs, old_abs)
+  if moving then
+    if model.path_equal(new_abs, target_abs) or system.get_file_info(new_abs) then
+      return false, "target already exists"
+    end
+    local target_info = system.get_file_info(target_dir)
+    if not target_info or target_info.type ~= "dir" then
+      return false, "target folder does not exist"
+    end
+  end
+
+  local file = io.open(project.abs_path, "rb")
+  if not file then return false, "cannot read project file" end
+  local text = file:read("*a")
+  file:close()
+
+  local new_text = text
+  if moving then
+    local moved_text, changed, move_err =
+      edit_project.move_include_text(text, old_rel, new_rel)
+    if not moved_text then
+      return false, move_err or "cannot update project file"
+    end
+    if changed == 0 then
+      return false, "source compile item not found in the project file"
+    end
+    new_text = moved_text
+  end
+
+  local reorder_source_rel = moving and new_rel or old_rel
+  local reordered_text, reorder_err = edit_project.reorder_compile_text(
+    new_text, reorder_source_rel, target_rel, position)
+  if not reordered_text then
+    return false, reorder_err or "cannot reorder compile items"
+  end
+  if reordered_text == text then
+    return false, "item is already in this position"
+  end
+
+  local parsed_ok, parsed = pcall(xml.parse, reordered_text)
+  if not parsed_ok or not parsed then
+    return false, "edited project file is not valid XML"
+  end
+
+  local tx = transaction.new()
+  tx:backup(project.abs_path)
+
+  if moving then
+    local moved, move_err = tx:move(old_abs, new_abs)
+    if not moved then
+      tx:rollback()
+      return false, move_err or "cannot move path"
+    end
+  end
+
+  local written, write_err = tx:write(project.abs_path, reordered_text)
+  if not written then
+    tx:rollback()
+    return false, write_err or "cannot write project file"
+  end
+
+  tx:commit()
+  if moving then
+    fsops.update_docs(old_abs, new_abs)
+  end
+
+  return true, nil, {
+    project = project,
+    moved = moving,
+    old_dir = model.dirname(old_abs),
+    new_dir = target_dir,
+    new_abs = new_abs,
+  }
+end
+
 ---Apply a move without asking for confirmation.
 ---@param source table
 ---@param target table
@@ -245,22 +386,46 @@ end
 local function describe_move(source, target)
   local source_name = source.name or "item"
   local target_name = target.name or "target"
-  if source.kind == "project" or is_solution_folder(source) then
-    return string.format('Move "%s" into "%s"?', source_name, target_name)
-  end
   return string.format('Move "%s" into "%s"?', source_name, target_name)
 end
 
----Validate, confirm and apply a move.
+local function is_cross_folder_reorder(source, target)
+  return source.abs_path and target.abs_path
+    and not model.path_equal(model.dirname(source.abs_path), model.dirname(target.abs_path))
+end
+
+local function describe_reorder(source, target, position)
+  if is_cross_folder_reorder(source, target) then
+    return string.format('Move "%s" into "%s" and reorder %s "%s"?',
+      source.name or "item",
+      model.basename(model.dirname(target.abs_path)),
+      position,
+      target.name or "target")
+  end
+  return string.format('Reorder "%s" %s "%s"?',
+    source.name or "item", position, target.name or "target")
+end
+
+---Validate, confirm and apply a drop. `position == "inside"` keeps the old
+---move-into-folder behavior; `before`/`after` reorders F# compile items.
 ---@param source table
 ---@param target table
+---@param position string|nil
 ---@param tree table
 ---@param opts table|nil { confirm = boolean, on_done = fun(ok, err) }
-function dnd.request_move(source, target, tree, opts)
+function dnd.request_drop(source, target, position, tree, opts)
   opts = opts or {}
-  local ok, reason = dnd.can_move(source, target)
+  position = position or "inside"
+  local reorder = position == "before" or position == "after"
+
+  local ok, reason
+  if reorder then
+    ok, reason = dnd.can_reorder(source, target)
+  else
+    ok, reason = dnd.can_move(source, target)
+  end
   if not ok then
-    notify("!", style.warn, reason or "cannot move item")
+    notify("!", style.warn, reason or "cannot drop item")
     return
   end
   if not tree then
@@ -269,14 +434,21 @@ function dnd.request_move(source, target, tree, opts)
   end
 
   local function run()
-    local moved, err = dnd.perform_move(source, target, tree)
-    if moved then
-      notify("i", style.text, "Moved " .. tostring(source.name or "item"))
+    local done, err, detail
+    if reorder then
+      done, err, detail = perform_reorder(source, target, position)
     else
-      notify("!", style.warn, err or "move failed")
+      done, err = dnd.perform_move(source, target, tree)
+    end
+
+    if done then
+      notify("i", style.text,
+        (reorder and "Reordered " or "Moved ") .. tostring(source.name or "item"))
+    else
+      notify("!", style.warn, err or (reorder and "reorder failed" or "move failed"))
     end
     if opts.on_done then
-      opts.on_done(moved, err)
+      opts.on_done(done, err, detail)
     end
   end
 
@@ -285,14 +457,32 @@ function dnd.request_move(source, target, tree, opts)
     return
   end
 
-  core.nag_view:show("Move in Solution", describe_move(source, target), {
-    { text = "Move", default_yes = true },
+  local title = reorder
+    and (is_cross_folder_reorder(source, target)
+      and "Move and Reorder in Project" or "Reorder in Project")
+    or "Move in Solution"
+  local message = reorder
+    and describe_reorder(source, target, position)
+    or describe_move(source, target)
+  local button = reorder and "Reorder" or "Move"
+
+  core.nag_view:show(title, message, {
+    { text = button, default_yes = true },
     { text = "Cancel", default_no = true },
   }, function(item)
-    if item.text == "Move" then
+    if item.text == button then
       run()
     end
   end)
+end
+
+---Validate, confirm and apply a move into a folder.
+---@param source table
+---@param target table
+---@param tree table
+---@param opts table|nil { confirm = boolean, on_done = fun(ok, err) }
+function dnd.request_move(source, target, tree, opts)
+  return dnd.request_drop(source, target, "inside", tree, opts)
 end
 
 return dnd

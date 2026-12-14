@@ -10,6 +10,7 @@ local keymap = require "core.keymap"
 local style = require "core.style"
 local ContextMenu = require "core.contextmenu"
 local dnd = require "plugins.solution_tree.dnd"
+local file_manager = require "plugins.file_manager"
 local model = require "plugins.solution_tree.model"
 local parser_sln = require "plugins.solution_tree.parser_sln"
 local parser_slnx = require "plugins.solution_tree.parser_slnx"
@@ -389,9 +390,12 @@ local function context_node(require_path)
   if not solution_view or core.active_view ~= solution_view then return nil end
   local node = solution_view.hovered or solution_view.selected
   if not node then return nil end
-  if require_path and not (node.abs_path or node.path
-      or (node.kind == "solution" and current_tree)) then
-    return nil
+  if require_path then
+    local path = node.abs_path or node.path
+    local has_path = path ~= nil and path ~= ""
+    if not has_path and not (node.kind == "solution" and current_tree) then
+      return nil
+    end
   end
   return node
 end
@@ -404,7 +408,10 @@ local function node_path(node)
   return node.abs_path or node.path
 end
 
-command.add(function() return context_node(false) end, {
+command.add(function()
+  local node = context_node(false)
+  return node ~= nil, node
+end, {
   ["solution:open-node"] = function(node)
     if node.kind == "file" then
       solution_view:open_node(node)
@@ -414,12 +421,33 @@ command.add(function() return context_node(false) end, {
   end,
 })
 
-command.add(function() return context_node(true) end, {
-  ["solution:copy-path"] = function(node)
+command.add(function()
+  local node = context_node(true)
+  return node ~= nil, node
+end, {
+  ["solution:copy-absolute-path"] = function(node)
     local path = node_path(node)
     if not path then return end
-    system.set_clipboard(path)
-    core.status_view:show_message("i", style.text, "Copied path")
+    file_manager.copy(file_manager.absolute(path), "Copied absolute path")
+  end,
+
+  ["solution:copy-local-path"] = function(node)
+    local path = node_path(node)
+    if not path then return end
+    file_manager.copy(file_manager.local_path(path), "Copied local path")
+  end,
+
+  ["solution:copy-name"] = function(node)
+    local path = node_path(node)
+    local name = node.name
+    if not name or name == "" then name = file_manager.name(path) end
+    file_manager.copy(name, "Copied name")
+  end,
+
+  -- [platform] Reveal the file/folder in the OS file manager.
+  ["solution:reveal-in-file-manager"] = function(node)
+    local path = node_path(node)
+    if path then file_manager.reveal(path) end
   end,
 })
 
@@ -449,8 +477,11 @@ local function add_context_menu()
     return solution_view.hovered ~= nil or solution_view.selected ~= nil
   end, {
     { text = "Open", command = "solution:open-node" },
+    { text = file_manager.label(), command = "solution:reveal-in-file-manager" },
     ContextMenu.DIVIDER,
-    { text = "Copy Path", command = "solution:copy-path" },
+    { text = "Copy Absolute Path", command = "solution:copy-absolute-path" },
+    { text = "Copy Local Path", command = "solution:copy-local-path" },
+    { text = "Copy Name", command = "solution:copy-name" },
   })
 
   menu:register(function()
@@ -649,11 +680,47 @@ local function setup()
     mark_dirty()
   end
   solution_view.can_drop = dnd.can_move
-  solution_view.on_drop = function(source, target)
-    dnd.request_move(source, target, current_tree, {
+  solution_view.on_drop = function(source, target, position)
+    dnd.request_drop(source, target, position, current_tree, {
       confirm = config.plugins.solution_tree.confirm_moves,
-      on_done = function(ok)
-        if ok and current_tree then
+      on_done = function(ok, err, detail)
+        if not (ok and current_tree and solution_view) then return end
+
+        local project = detail and detail.project
+        if not project then
+          load_solution(current_tree.source_path, { panel = "keep" })
+          return
+        end
+
+        -- Cross-folder reorder: refresh only the source/target folders and
+        -- the affected project instead of reparsing the whole solution.
+        if detail.moved then
+          local old_node = detail.old_dir and find_loaded_dir(detail.old_dir)
+          local new_node = detail.new_dir and find_loaded_dir(detail.new_dir)
+          if old_node and old_node.loaded then
+            project_files.reload(old_node, config.plugins.solution_tree)
+          end
+          if new_node and new_node ~= old_node and new_node.loaded then
+            project_files.reload(new_node, config.plugins.solution_tree)
+          end
+        end
+
+        if project_files.refresh_compile_order(project) then
+          if detail.new_abs then
+            local selected
+            walk_tree(current_tree.root, function(node)
+              if not selected and node.kind == "file" and node.abs_path
+                  and model.path_equal(node.abs_path, detail.new_abs) then
+                selected = node
+              end
+            end)
+            if selected then
+              solution_view.selected = selected
+              mark_dirty()
+            end
+          end
+          solution_view:rebuild_rows()
+        else
           load_solution(current_tree.source_path, { panel = "keep" })
         end
       end,

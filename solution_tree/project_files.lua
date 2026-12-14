@@ -312,4 +312,33 @@ function project_files.reload(node, config)
   project_files.ensure_loaded(node, config)
 end
 
+---Re-read the F# compile order and re-sort already loaded nodes in memory.
+---Used after a drag reorder so the whole solution does not need to be
+---reparsed and rescanned from disk.
+---@param project table
+---@return boolean refreshed
+function project_files.refresh_compile_order(project)
+  if not project or project.project_kind ~= "fsproj" or not project.abs_path then
+    return false
+  end
+  if not system or not system.get_file_info or not system.get_file_info(project.abs_path) then
+    return false
+  end
+
+  local order = project_files.fsharp_compile_order(project.abs_path)
+  if #order == 0 then return false end
+  project_files.set_compile_order(project, order)
+
+  local function resort(node)
+    if not node.children or #node.children == 0 then return end
+    project_files.sort_nodes(node.children, project)
+    for _, child in ipairs(node.children) do
+      resort(child)
+    end
+  end
+  resort(project)
+
+  return true
+end
+
 return project_files
