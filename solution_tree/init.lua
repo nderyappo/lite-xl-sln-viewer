@@ -337,6 +337,12 @@ local function autodetect()
   if #candidates == 0 then
     set_empty("No .sln/.slnx found. Put a solution into the project folder or press Cmd+Option+O.",
       "No solution found")
+    -- Nothing solution-related in this project: if the panel currently shows
+    -- a solution (e.g. after "change project folder"), fall back to the
+    -- regular file tree instead of leaving an empty solution panel.
+    if panel_mode() == "solution" then
+      show_file_view()
+    end
   elseif #candidates == 1 then
     load_solution(candidates[1], { panel = single_panel })
   else
