@@ -495,6 +495,9 @@ end
 
 function SolutionView:open_path(filename)
   if not filename or filename == "" then return end
+  -- [Windows] The solution model stores paths with forward slashes;
+  -- normalize them before is_absolute_path(), which expects native ones.
+  filename = common.normalize_path(filename)
   if not common.is_absolute_path(filename) then
     if not core.project_dir then return end
     filename = core.project_dir .. PATHSEP .. filename

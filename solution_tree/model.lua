@@ -7,6 +7,15 @@ local model = {}
 
 model.pathsep = package.config:sub(1, 1)
 
+-- [Windows] NTFS is case-insensitive; compare path components ignoring case.
+-- The original case is preserved in returned paths.
+local IS_WINDOWS = package.config:sub(1, 1) == "\\"
+
+local function same_part(a, b)
+  if IS_WINDOWS then return a:lower() == b:lower() end
+  return a == b
+end
+
 local KIND_ORDER = {
   solution = 0,
   folder = 1,
@@ -135,13 +144,14 @@ function model.relative_path(base, target)
   if not base or not target then return nil end
   local base_root, base_rest = split_root(model.normalize_path(base))
   local target_root, target_rest = split_root(model.normalize_path(target))
-  if base_root ~= target_root then return nil end
+  -- [Windows] Drive letters are case-insensitive.
+  if not same_part(base_root, target_root) then return nil end
 
   local base_segments = collapse_segments(base_rest, base_root ~= "")
   local target_segments = collapse_segments(target_rest, target_root ~= "")
   local i = 1
   while base_segments[i] and target_segments[i]
-      and base_segments[i] == target_segments[i] do
+      and same_part(base_segments[i], target_segments[i]) do
     i = i + 1
   end
 
@@ -153,6 +163,29 @@ function model.relative_path(base, target)
     out[#out + 1] = target_segments[j]
   end
   return #out > 0 and table.concat(out, "/") or "."
+end
+
+---Compare two paths, ignoring case on Windows.
+---@param a string|nil
+---@param b string|nil
+---@return boolean
+function model.path_equal(a, b)
+  if a == nil or b == nil then return a == b end
+  return same_part(model.normalize_path(a), model.normalize_path(b))
+end
+
+---Check whether `path` is equal to `prefix` or located inside it.
+---@param path string|nil
+---@param prefix string|nil
+---@return boolean
+function model.path_under(path, prefix)
+  if not path or not prefix then return false end
+  path, prefix = model.normalize_path(path), model.normalize_path(prefix)
+  -- [Windows] Paths are case-insensitive.
+  if IS_WINDOWS then path, prefix = path:lower(), prefix:lower() end
+  -- Avoid producing a double separator when the prefix is a root ("/" or "C:/").
+  local prefix_sep = prefix:sub(-1) == "/" and prefix or prefix .. "/"
+  return path == prefix or path:sub(1, #prefix_sep) == prefix_sep
 end
 
 function model.project_name_from_path(path)

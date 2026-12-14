@@ -5,6 +5,22 @@ if not ok then common = nil end
 
 local state = {}
 
+-- [Windows] os.rename() cannot replace an existing file, unlike POSIX.
+-- The state file already exists after the first run, so saving would fail
+-- on Windows without this helper.
+local IS_WINDOWS = package.config:sub(1, 1) == "\\"
+
+local function rename_replace(from, to)
+  local ok, err = os.rename(from, to)
+  if ok then return true end
+
+  if not IS_WINDOWS then return false, err end
+
+  -- [Windows] Remove the old file and retry the rename.
+  if not os.remove(to) then return false, err end
+  return os.rename(from, to)
+end
+
 local function file_path()
   if not USERDIR then return nil end
   return USERDIR .. (PATHSEP or "/") .. "solution_state.lua"
@@ -141,7 +157,7 @@ function state.save(data)
   file:write("\n")
   file:close()
 
-  local renamed = os.rename(tmp, path)
+  local renamed = rename_replace(tmp, path)
   if not renamed then
     os.remove(tmp)
     return false

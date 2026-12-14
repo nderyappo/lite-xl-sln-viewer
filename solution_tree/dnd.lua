@@ -77,7 +77,7 @@ function dnd.can_move(source, target)
 
     local target_dir = target.kind == "project"
       and model.dirname(target.abs_path) or target.abs_path
-    if target_dir == model.dirname(source.abs_path) then
+    if model.path_equal(target_dir, model.dirname(source.abs_path)) then
       return false, "item is already in this folder"
     end
 
@@ -166,7 +166,7 @@ local function perform_real_move(source, target)
   end
 
   local new_abs = model.join_path(target_dir, model.basename(old_abs))
-  if new_abs == old_abs then
+  if model.path_equal(new_abs, old_abs) then
     return false, "item is already in this folder"
   end
   if system.get_file_info(new_abs) then

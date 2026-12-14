@@ -17,6 +17,9 @@ local project_files = require "plugins.solution_tree.project_files"
 local state = require "plugins.solution_tree.state"
 local SolutionView = require "plugins.solution_tree.view"
 
+-- [platform] macOS uses cmd+option; Windows/Linux use ctrl+alt.
+local IS_MAC = PLATFORM == "Mac OS X"
+
 local parsers = {
   sln = parser_sln,
   slnx = parser_slnx,
@@ -177,7 +180,7 @@ local function load_solution(path, opts)
   end
 
   local session
-  if current_tree and path == current_tree.source_path then
+  if current_tree and model.path_equal(path, current_tree.source_path) then
     session = capture_session()
   end
   if not session then
@@ -421,8 +424,9 @@ command.add(function() return context_node(true) end, {
 })
 
 keymap.add_direct {
-  ["cmd+option+s"] = "solution:toggle",
-  ["cmd+option+o"] = "solution:pick",
+  -- [macOS] cmd+option+s/o; [Windows/Linux] ctrl+alt+s/o.
+  [IS_MAC and "cmd+option+s" or "ctrl+alt+s"] = "solution:toggle",
+  [IS_MAC and "cmd+option+o" or "ctrl+alt+o"] = "solution:pick",
 }
 
 -- Append (not overwrite) the document/treeview bindings: the command
@@ -524,8 +528,8 @@ local function find_loaded_dir(path)
   walk_tree(current_tree.root, function(node)
     if found then return end
     if node.kind == "project" and node.loaded and node.abs_path then
-      if model.dirname(node.abs_path) == path then found = node end
-    elseif node.kind == "folder" and node.loaded and node.abs_path == path then
+      if model.path_equal(model.dirname(node.abs_path), path) then found = node end
+    elseif node.kind == "folder" and node.loaded and model.path_equal(node.abs_path, path) then
       found = node
     end
   end)
@@ -538,7 +542,7 @@ local function handle_fs_change(path)
   if not current_tree then return end
 
   local solution_path = current_tree.source_path
-  if path == solution_path then
+  if model.path_equal(path, solution_path) then
     pending_solution = true
     solution_reload_at = system.get_time() + 0.3
     return
@@ -546,7 +550,7 @@ local function handle_fs_change(path)
 
   -- The solution file itself lives in this directory. Check its mtime first:
   -- a project file change in the same folder must not trigger a full reparse.
-  if path == model.dirname(solution_path) then
+  if model.path_equal(path, model.dirname(solution_path)) then
     local info = system.get_file_info(solution_path)
     local modified = info and info.modified or nil
     if modified and modified ~= solution_modified then

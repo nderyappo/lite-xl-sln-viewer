@@ -28,6 +28,22 @@ function Transaction:backup(path)
   end
 end
 
+-- [Windows] os.rename() cannot replace an existing file, unlike POSIX.
+-- Used by atomic writes and rollback so saving .sln/.csproj and restoring
+-- backups works on every platform.
+local IS_WINDOWS = package.config:sub(1, 1) == "\\"
+
+local function rename_replace(from, to)
+  local ok, err = os.rename(from, to)
+  if ok then return true end
+
+  if not IS_WINDOWS then return false, err end
+
+  -- [Windows] Remove the old file and retry the rename.
+  if not os.remove(to) then return false, err end
+  return os.rename(from, to)
+end
+
 local function atomic_write(path, content)
   local tmp = path .. ".solution_tree.tmp"
   local file, err = io.open(tmp, "wb")
@@ -35,7 +51,7 @@ local function atomic_write(path, content)
   file:write(content)
   file:close()
 
-  local ok, rename_err = os.rename(tmp, path)
+  local ok, rename_err = rename_replace(tmp, path)
   if not ok then
     os.remove(tmp)
     return false, rename_err
@@ -58,7 +74,8 @@ end
 function Transaction:rollback()
   for index = #self.moves, 1, -1 do
     local move = self.moves[index]
-    os.rename(move.target, move.source)
+    -- [Windows] Destination may already exist; rename_replace handles it.
+    rename_replace(move.target, move.source)
   end
   self.moves = {}
 

@@ -137,11 +137,12 @@ function project_files.set_compile_order(project, order)
 
     local dir = model.dirname(absolute)
     while dir do
-      if dir == project_dir then
+      if model.path_equal(dir, project_dir) then
         folder_rank[dir] = math.min(folder_rank[dir] or rank, rank)
         break
       end
-      if dir:sub(1, #project_dir + 1) ~= project_dir .. "/" then
+      -- [Windows] path_under ignores case there; on POSIX it is exact.
+      if not model.path_under(dir, project_dir) then
         break
       end
       folder_rank[dir] = math.min(folder_rank[dir] or rank, rank)

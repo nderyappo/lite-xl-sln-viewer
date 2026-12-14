@@ -1,6 +1,7 @@
 -- mod-version:3
 -- Filesystem helpers and open-document path updates.
 local core = require "core"
+local common = require "core.common"
 local model = require "plugins.solution_tree.model"
 
 local fsops = {}
@@ -28,11 +29,18 @@ function fsops.move_path(source, target)
 end
 
 function fsops.update_docs(source, target)
+  local source_n = model.normalize_path(source)
+  local target_n = model.normalize_path(target)
+
   for _, doc in ipairs(core.docs or {}) do
-    local absolute = doc.abs_filename
-    if absolute and (absolute == source or absolute:sub(1, #source + 1) == source .. "/") then
-      local new_path = target .. absolute:sub(#source + 1)
-      doc:set_filename(core.normalize_to_project_dir(new_path), new_path)
+    local absolute = doc.abs_filename and model.normalize_path(doc.abs_filename)
+    if absolute and model.path_under(absolute, source_n) then
+      local new_path = target_n .. absolute:sub(#source_n + 1)
+      -- [Windows] Pass the native absolute path back to Lite XL.
+      doc:set_filename(
+        core.normalize_to_project_dir(new_path),
+        common.normalize_path(new_path)
+      )
     end
   end
 end
